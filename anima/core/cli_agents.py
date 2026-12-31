@@ -35,6 +35,7 @@ from ..tools.mcp_client import _SAFE_BASE_ENV_KEYS
 from ..tools.server import _family, _signal
 from ..tools.web import redact_known_secrets
 from .being import BeingRoom
+from .tasks import TaskContinuityManager
 
 if TYPE_CHECKING:
     from .world import World
@@ -154,7 +155,7 @@ class CliAgentRunner:
 
     def start(
         self, *, being_id: str, agent: str, goal: str, files: list[str] | None = None, minutes: float | None = None,
-        parent_episode_id: int | None = None, notify_when_done: bool = False,
+        parent_episode_id: int | None = None, parent_task_id: int | None = None, notify_when_done: bool = False,
     ) -> dict[str, Any]:
         config, name, text = self.world.config, str(agent or "").strip().lower(), str(goal or "").strip()
         config.refresh()
@@ -176,11 +177,13 @@ class CliAgentRunner:
         asked = hashlib.sha256(json.dumps([text, files or []]).encode()).hexdigest()  # `goal` in the database holds only the beginning
         shown = text if len(text) <= 1200 else text[:1199] + "…"
         slot = lock = None
+        continuity = TaskContinuityManager(self.store)
         try:
             with self.store.tx() as c:
                 for same in c.execute("SELECT id FROM background_tasks WHERE being_id=? AND mode='cli' AND model=? AND goal=? AND status IN ('queued','running')",
                                       (being_id, name, shown)).fetchall():
                     if (self.store.kv_get(f"cli_agent:{same['id']}") or {}).get("asked") == asked:
+                        continuity.attach_parent(being_id, parent_task_id, same["id"], "cli_agent")
                         # As with background_task, a later request can opt into
                         # a wake without losing an earlier request for one.
                         if notify_when_done:
@@ -196,6 +199,7 @@ class CliAgentRunner:
                     "INSERT INTO background_tasks(being_id, parent_episode_id, goal, mode, status, model, max_steps, notify_when_done, started_at) "
                     "VALUES (?, ?, ?, 'cli', 'queued', ?, 0, ?, ?)", (being_id, parent_episode_id, shown, name, int(notify_when_done), utc_now()),
                 ).lastrowid)
+                continuity.attach_parent(being_id, parent_task_id, task_id, "cli_agent")
                 lock = self.world.task_lock(task_id)
                 if not lock.acquire():
                     lock = None
@@ -212,7 +216,9 @@ class CliAgentRunner:
                 keeper = self._launch(room, task_id, name, text, copies, job, (slot.fileno(), lock.fileno()))
             except BaseException as exc:
                 with self.store.tx() as c:
-                    c.execute("UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=?", (utc_now(), str(exc)[:500], task_id))
+                    c.execute("UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=? AND status='queued'",
+                              (utc_now(), str(exc)[:500], task_id))
+                    continuity.finish_native_job(c, task_id)
                     c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{task_id}",))
                 raise
         finally:  # after launch the keeper owns both locks
@@ -419,6 +425,7 @@ def _finish(store: Store, config: Any, task_id: int, status: str, error: str, *,
         claimed = c.execute("UPDATE background_tasks SET status=?, error=?, ended_at=? WHERE id=? AND status IN ('queued','running')",
                             (status, "" if status == "done" else error, utc_now(), task_id)).rowcount
         c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
+        TaskContinuityManager(store).finish_native_job(c, task_id)
         if claimed:
             c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, ?)", (task_id, report))
         else:

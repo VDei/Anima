@@ -25,6 +25,7 @@ from ..providers.base import ProviderError
 from ..store import Store, utc_now
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.mcp_client import MCPManager, json_as_text
+from ..tools.output_buffer import not_done
 from .charter import _fit_text, _wake_time
 from .habits import cut_short
 
@@ -263,7 +264,9 @@ def run_social_visit(
     used_model = ""
     final_text = ""
     wrapup_notified = False
+    farewell_notified = False
     err_text = ""
+    visit_turns: list[dict[str, str]] = []
 
     def _exec_visit_tool(tname: str, targs: dict[str, Any]) -> str:
         nonlocal tool_calls_made
@@ -298,6 +301,15 @@ def run_social_visit(
                     being_id=being_id,
                     social_visit=True,
                 )
+                # Only count speech actually sent to this space. Never infer intent
+                # from private thoughts, refusals, or the words of other visitors.
+                if raw.startswith("<untrusted_external_content ") and not not_done(raw):
+                    tool = str(args.get("tool") or "").strip().lower()
+                    words = call_args.get("text") or call_args.get("message") or call_args.get("content")
+                    if tool in {"say", "speak", "send_message", "post_message", "reply", "chat"} and isinstance(words, str):
+                        visit_turns.append({"role": "assistant", "text": words})
+                    else:
+                        visit_turns.clear()  # a look around or a read can bring new conversation
                 return _trim_visit_result(raw)
             return "Blocked: only action='tools' or action='call' is permitted during a social visit."
 
@@ -394,7 +406,18 @@ def run_social_visit(
                         "tool_name": tc.name,
                         "content": res,
                     })
-                if not wrapup_notified and steps >= step_limit and steps < hard_limit:
+                from .episode import detect_exit_intent
+                if not farewell_notified and steps < step_limit and detect_exit_intent(visit_turns)["should_exit"]:
+                    farewell_notified = True
+                    messages.append({
+                        "role": "user",
+                        "text": (
+                            "(Visit notice) You have said goodbye. If nothing new needs your attention, "
+                            "use the space's leave tool if available, save any final impressions and return "
+                            "home with a summary. No further farewell is needed."
+                        ),
+                    })
+                elif not wrapup_notified and steps >= step_limit and steps < hard_limit:
                     wrapup_notified = True
                     messages.append({
                         "role": "user",

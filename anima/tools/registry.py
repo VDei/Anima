@@ -614,6 +614,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["start", "status", "list", "cancel"], "description": "Action to perform."},
                 "goal": {"type": "string", "description": "Clear read-only research or verification goal (for start, up to 1200 characters)."},
                 "mode": {"type": "string", "enum": ["research", "check"], "description": "Use 'check' for verification requiring a source lookup. Default is 'research'."},
+                "parent_task_id": {"type": "integer", "description": "Optional task_control ID whose work waits for this report (start only)."},
                 "notify_when_done": {"type": "boolean", "description": "If true, wake you immediately when the subagent finishes."},
                 "task_id": {"type": "integer", "description": "Task ID (for status/cancel)."},
             },
@@ -631,6 +632,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["list", "start", "status", "stop"], "description": "'list' shows the allowed CLIs and your latest tasks."},
                 "agent": {"type": "string", "description": "Name of the CLI as in 'list' (for start)."},
+                "parent_task_id": {"type": "integer", "description": "Optional task_control ID whose work waits for this report (start only)."},
                 "goal": {"type": "string", "description": "The whole task, with what the result has to be (for start)."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Files or folders of your room to copy into its folder (for start). Your own stay as they are."},
                 "minutes": {"type": "number", "description": "The most that it may take, within the limit of your creator (for start)."},
@@ -689,10 +691,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": [
                         "start", "list", "get", "work", "update", "wait_external", "resume",
-                        "complete", "cancel", "guidance_save", "guidance_list", "guidance_remove",
+                        "complete", "cancel", "link_job", "job_finished",
+                        "guidance_save", "guidance_list", "guidance_remove", "recover",
+                        "event_set", "event_list", "event_cancel",
                     ],
                     "description": "Task continuity or standing guidance action.",
                 },
+                "episode_id": {"type": "integer", "description": "Completed episode to recover with title. Previews by default."},
+                "apply": {"type": "boolean", "description": "Set true only to save the previewed task."},
+                "event_id": {"type": "string", "description": "Stable event name for event_set (schedule or reschedule) or event_cancel."},
+                "starts_at": {"type": "string", "description": "ISO 8601 start with UTC offset for event_set. Wakes you before the event."},
+                "ends_at": {"type": "string", "description": "ISO 8601 end. Defaults to an hour after start."},
+                "lead_minutes": {"type": "integer", "description": "Minutes before the event to wake, 0 to 120. Defaults to 5."},
                 "task_id": {"type": "integer", "description": "Task ID. Call work before continuing this task with other tools."},
                 "title": {"type": "string", "description": "Short task title (for start)."},
                 "spec": {"type": "string", "description": "Detailed task scope (for start)."},
@@ -714,6 +724,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "source_ref": {"type": "string", "description": "Optional idempotency key for deduplicating start requests."},
                 "max_continuations": {"type": "integer", "description": "Maximum unproductive continuations before blocking (default 5)."},
                 "key": {"type": "string", "description": "Stable slug key for standing guidance (for guidance_save/guidance_remove)."},
+                "job_id": {"type": "string", "description": "Delegated job/run ID (for link_job/job_finished)."},
+                "source": {"type": "string", "description": "Use background_task or cli_agent for local numeric job IDs. For external runs give the same worker name for link_job and job_finished."},
+                "label": {"type": "string", "description": "Short job label (for link_job)."},
+                "status": {"type": "string", "description": "Required for job_finished. One of completed, failed, cancelled or interrupted. Local jobs finish automatically."},
+                "emit_owner_notice": {"type": "boolean", "description": "Request a follow-up reminder to use message_creator. No automatic owner messages."},
                 "text": {"type": "string", "description": "Standing working rule text (for guidance_save)."},
                 "include_terminal": {"type": "boolean", "description": "Include completed/cancelled tasks (for list)."},
             },
@@ -1476,8 +1491,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return content
             if action == "write":
                 path = str(args.get("path") or "")
+                from .skills import is_skill_path
+
                 key = os.path.normpath(path.strip().lstrip("/"))
                 ctx.unconfirmed_writes.add(key)
+                if is_skill_path(path, room_root=room.root):
+                    return "Error: manage playbooks in `skills/` via the `skill` tool, not `room_file`."
                 content, mode = _what_to_write(args, path)
                 _ask_for_mode(args, room.text_of(path), content, f"'{path}'")
                 saved = room.write_file(path, content, mode=mode)
@@ -2138,6 +2157,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     goal=str(args.get("goal") or ""),
                     mode=str(args.get("mode") or "research"),
                     parent_episode_id=ctx.episode_id,
+                    parent_task_id=args.get("parent_task_id"),
                     # Without a daemon the report is the answer to this very call, and must not wake her again.
                     notify_when_done=ctx.subagents.world.daemon_running and notify,
                     # A matching job in another process returns no inline report.
@@ -2182,6 +2202,25 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
             tm = TaskContinuityManager(ctx.store)
             act = str(args.get("action") or "list").strip().lower()
+            if act == "recover":
+                return json.dumps(tm.recover_historical_task_from_episode(
+                    ctx.being_id, int(args.get("episode_id") or 0), title=str(args.get("title") or ""),
+                    apply=args.get("apply") is True,
+                ), ensure_ascii=False)
+            if act in ("event_set", "event_cancel", "event_list"):
+                from ..core.scheduled_events import DEFAULT_LEAD_MINUTES, ScheduledEventManager
+
+                events = ScheduledEventManager(ctx.store)
+                eid = str(args.get("event_id") or "")
+                if act == "event_list":
+                    return json.dumps({"ok": True, "events": events.list_events(ctx.being_id)}, ensure_ascii=False)
+                if act == "event_cancel":
+                    return json.dumps(events.cancel_event(ctx.being_id, eid), ensure_ascii=False)
+                return json.dumps(events.upsert_event(
+                    ctx.being_id, eid, title=str(args.get("title") or eid),
+                    starts_at=str(args.get("starts_at") or ""), ends_at=str(args.get("ends_at") or ""),
+                    lead_minutes=args.get("lead_minutes", DEFAULT_LEAD_MINUTES), channel=str(args.get("channel") or ""),
+                ), ensure_ascii=False)
             if act == "start":
                 return json.dumps(
                     tm.start_task(
@@ -2259,6 +2298,29 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     tm.cancel_task(ctx.being_id, int(args.get("task_id") or 0), reason=str(args.get("reason") or "")),
                     ensure_ascii=False,
                 )
+            if act == "link_job":
+                return json.dumps(
+                    tm.link_background_job(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        str(args.get("job_id") or ""),
+                        source=str(args.get("source") or "background_task"),
+                        label=str(args.get("label") or ""),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "job_finished":
+                result = tm.on_background_job_finalized(
+                    ctx.being_id,
+                    str(args.get("job_id") or ""),
+                    status=str(args.get("status") or ""),
+                    source=str(args.get("source") or "background_task"),
+                    summary=str(args.get("summary") or ""),
+                    emit_owner_notice=_parse_bool(args.get("emit_owner_notice"), default=False),
+                )
+                if result.get("emit_owner_notice"):
+                    result["notice"] = "No automatic message was sent. Use message_creator for your requested update."
+                return json.dumps(result, ensure_ascii=False)
             if act == "guidance_save":
                 return json.dumps(tm.save_guidance(ctx.being_id, str(args.get("key") or ""), str(args.get("text") or "")), ensure_ascii=False)
             if act == "guidance_list":
@@ -2284,6 +2346,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     files=files if isinstance(files, list) else [files],
                     minutes=float(args.get("minutes") or 0),
                     parent_episode_id=ctx.episode_id,
+                    parent_task_id=args.get("parent_task_id"),
                     notify_when_done=_parse_bool(args.get("notify_when_done"), default=False),
                 ), ensure_ascii=False)
             if act == "list":

@@ -49,6 +49,7 @@ from ..tools.documents import (
     resolve_safe_room_attachment,
     sanitize_filename,
     storage_basename,
+    media_transfer_type,
     validate_static_image_bytes,
     wrap_untrusted_document,
     same_download,
@@ -272,7 +273,7 @@ class TelegramBridge:
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
         safe_fn = sanitize_filename(filename).replace('"', "_").replace("\r", "").replace("\n", "")
-        safe_mime = str(mime_type or "application/octet-stream").replace("\r", "").replace("\n", "")
+        safe_mime = media_transfer_type(safe_fn, mime_type)
         boundary = f"----AnimaMedia{id(raw_bytes):x}"
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
@@ -335,6 +336,9 @@ class TelegramBridge:
         token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
+        filename = sanitize_filename(filename)
+        if not filename.lower().endswith((".ogg", ".opus")):
+            filename = "voice.ogg"
         boundary = f"----AnimaBoundary{id(ogg_bytes):x}"
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
@@ -2022,6 +2026,8 @@ class TelegramBridge:
                     self._refuse(uid, chat_id, str(replay))
                 self._advance_offset(uid + 1)
                 continue
+            if res.get("task_receipt"):
+                self._send_notice(chat_id, res["task_receipt"]["ack"])
             if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)
             if caption_command and res.get("command") and not res.get("reply"):  # `/dream` answers only when it is done

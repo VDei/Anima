@@ -17,7 +17,7 @@ from typing import Any
 
 from ..channels.email_channel import server_and_port
 from ..channels.telegram import wrong_setting
-from ..config import PROVIDER_PRESETS, Config
+from ..config import OPENCODE_GO_URL, PROVIDER_PRESETS, Config
 from ..core.cli_agents import AGENTS, installed
 from ..credentials import public_url
 from ..tools.web import _http_opener
@@ -30,7 +30,7 @@ FIELDS = {
     "computer": "computer_use_token", "browser": "browser_bridge_token", "federation": "federation_token",
     "google_tts": "google_tts_api_key", "google_tts_2": "google_tts_api_key_2", "google_tts_3": "google_tts_api_key_3",
 }
-MODELS = {"openai", "anthropic", "gemini", "openrouter", "splash", "unsloth", "lmstudio", "llamacpp"}
+MODELS = {"openai", "anthropic", "gemini", "openrouter", "opencode_go", "splash", "unsloth", "lmstudio", "llamacpp"}
 ALIASES = MODELS | {"github", "typesafe", "groq", "tavily", "google_tts", "google_tts_2", "google_tts_3"}
 NEW_FIELDS = ("email_app_password", "google_tts_api_key", "google_tts_api_key_2", "google_tts_api_key_3", "browser_bridge_token")
 CHECK_URLS = {
@@ -38,6 +38,7 @@ CHECK_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
     "openai": "https://api.openai.com/v1/models",
     "openrouter": "https://openrouter.ai/api/v1/key",
+    "opencode_go": OPENCODE_GO_URL + "/v1/usage",
     "groq": "https://api.groq.com/openai/v1/models",
     "github": "https://api.github.com/user",
     "tavily": "https://api.tavily.com/usage",
@@ -141,6 +142,9 @@ def validate_edit(cfg: Config, data: dict) -> str:
             return "Enter an HTTP or HTTPS address without credentials or a query."
     urls = data.get("provider_urls")
     single = data.get("provider_url")
+    if ((isinstance(urls, dict) and any(str(k).strip().lower() == "opencode_go" and v for k, v in urls.items()))
+            or (isinstance(single, dict) and str(single.get("provider")).strip().lower() == "opencode_go")):
+        return "OpenCode Go uses its own fixed service address."
     addresses = list(urls.values()) if isinstance(urls, dict) else []
     if isinstance(single, dict):
         addresses.append(single.get("base_url", ""))
@@ -267,6 +271,8 @@ def _check_key(name: str, secret: str) -> str:
             return "unavailable"
         body = json.loads(response.read(2_000_000))
         if not isinstance(body, dict) or not body or "error" in body or body.get("ok") is False:
+            return "unavailable"
+        if name == "opencode_go" and not isinstance(body.get("usage"), dict):
             return "unavailable"
     return "verified"
 

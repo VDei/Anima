@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from typing import Any, Callable
 
 from ..config import Config
@@ -15,7 +16,7 @@ from ..core.charter import _wake_time, delivered_creator_messages
 from ..core.habits import HabitTracker, _same, _says_nothing, confidence_in, cut_short, texts_in
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
-from ..store import Store, utc_now
+from ..store import Store, parse_row_id, utc_now
 from .lint import format_lint_report, lint_memory_graph
 from .recall import _LATER, MemoryEngine, Question, _tokenize_hybrid
 
@@ -31,26 +32,142 @@ def _waiting(store: Store, being_id: str, *, after: int = 0) -> int:
     return int(row["n"]) if row else 0
 
 
-def should_dream(store: Store, being_id: str, *, threshold: int = 5) -> bool:
+DEFAULT_DREAM_COOLDOWN_S = 1800.0
+
+
+def _dream_in_cooldown(store: Store, being_id: str, *, now_ts: float | None = None) -> bool:
+    raw = store.kv_get(f"dream_cooldown_until:{being_id}", 0.0)
+    try:
+        until = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    return until > now
+
+
+def _set_dream_cooldown(
+    store: Store,
+    being_id: str,
+    seconds: float = DEFAULT_DREAM_COOLDOWN_S,
+    *,
+    now_ts: float | None = None,
+) -> None:
+    now = time.time() if now_ts is None else float(now_ts)
+    store.kv_set(f"dream_cooldown_until:{being_id}", now + max(1.0, float(seconds)))
+
+
+def _parse_supersede_links(raw: Any) -> list[tuple[int, int]]:
+    """Parse validated `(old_id, new_id)` memory supersession pairs from dream JSON."""
+    out: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        old_id = parse_row_id(item.get("old_id"))
+        new_id = parse_row_id(item.get("new_id"))
+        if old_id and new_id and old_id != new_id and (old_id, new_id) not in seen:
+            seen.add((old_id, new_id))
+            out.append((old_id, new_id))
+    return out
+
+
+def _apply_supersede_link(conn: Any, being_id: str, old_id: int, new_id: int) -> bool:
+    """Apply one validated supersede link inside an active SQLite write transaction."""
+    if not parse_row_id(old_id) or not parse_row_id(new_id):
+        return False
+    # A distinct live target with no outgoing edge cannot lead back to the source.
+    return conn.execute(
+        "UPDATE memories SET superseded_by = ? WHERE id = ? AND being_id = ? "
+        "AND archived = 0 AND superseded_by IS NULL AND id != ? AND EXISTS ("
+        "SELECT 1 FROM memories WHERE id = ? AND being_id = ? AND archived = 0 AND superseded_by IS NULL)",
+        (new_id, old_id, being_id, new_id, new_id, being_id),
+    ).rowcount == 1
+
+
+def _correction_candidates(store: Store, being_id: str, report: dict) -> dict[tuple[int, int], dict]:
+    """Offer only complete, similarly attributed memory pairs identified by the local linter."""
+    offered = {}
+    for pair in report.get("duplicate_memories", [])[:8]:
+        old, new = pair["older_id"], pair["newer_id"]
+        row = store.query_one(
+            "SELECT a.content AS old_text, b.content AS new_text FROM memories a JOIN memories b "
+            "ON a.being_id=b.being_id AND a.authority=b.authority AND a.speaker=b.speaker AND a.source=b.source "
+            "WHERE a.being_id=? AND a.id=? AND b.id=? AND a.archived=0 AND b.archived=0 "
+            "AND a.superseded_by IS NULL AND b.superseded_by IS NULL "
+            "AND length(a.content)<=400 AND length(b.content)<=400",
+            (being_id, old, new),
+        )
+        if row:
+            offered[old, new] = {"old_id": old, "new_id": new, **row}
+        if len(offered) >= 3:
+            break
+    return offered
+
+
+def _merge_ongoing_projects(
+    existing: Any,
+    incoming: Any,
+    *,
+    max_items: int = 8,
+    max_chars: int = 200,
+) -> list[str]:
+    """Durably merge ongoing project threads without dropping active items on partial dream updates."""
+    out: list[str] = []
+    seen: set[str] = set()
+    # A partial update may reorder known projects. New additions use free slots only.
+    active = {re.sub(r"\s+", " ", raw).strip()[:max_chars].casefold()
+              for raw in (existing if isinstance(existing, list) else []) if isinstance(raw, str) and raw.strip()}
+    for source in (incoming, existing):
+        if not isinstance(source, list):
+            continue
+        for raw in source:
+            if not isinstance(raw, str):
+                continue
+            val = re.sub(r"\s+", " ", raw).strip()[:max_chars]
+            if not val:
+                continue
+            key = val.casefold()
+            if key in seen or (key not in active and len(active | seen) >= max_items):
+                continue
+            seen.add(key)
+            out.append(val)
+            if len(out) >= max_items:
+                return out
+    return out
+
+
+def should_dream(
+    store: Store,
+    being_id: str,
+    *,
+    threshold: int = 5,
+    respect_cooldown: bool = False,
+    now_ts: float | None = None,
+) -> bool:
     """Whether enough wakings wait for a dream. If the last one has failed, only those since then count, or it would fail after each waking."""
+    if respect_cooldown and _dream_in_cooldown(store, being_id, now_ts=now_ts):
+        return False
     return _waiting(store, being_id, after=store.kv_get(f"dream_failed:{being_id}", 0)) >= max(1, threshold)
 
 
-_DREAM_KEYS = {"insights", "focus_threads", "mental_models", "creator_profile", "voice_anchor"}
+_DREAM_KEYS = frozenset({"insights", "focus_threads", "mental_models", "creator_profile", "voice_anchor"})
+_HYGIENE_KEYS = frozenset({"ongoing_projects", "completed_projects", "supersede_links"})
 
 
-def _extract_dream(text: str) -> dict[str, Any] | None:
+def _extract_dream(text: str, keys: frozenset[str] = _DREAM_KEYS) -> dict[str, Any] | None:
     """The last JSON object with a dream in a reply. Thoughts and drafts can stand before it. None if it was cut off."""
     found, last, at = None, set(), 0
     while (at := text.find("{", at)) >= 0:
         try:
             value, end = json.JSONDecoder(strict=False).raw_decode(text, at)
         except (ValueError, RecursionError):
-            if (key := re.match(r'\{\s*"(\w+)"', text[at:at + 200])) and key[1] in _DREAM_KEYS:
+            if (key := re.match(r'\{\s*"(\w+)"', text[at:at + 200])) and key[1] in keys:
                 found = None
             at += 1
             continue
-        if parts := value.keys() & _DREAM_KEYS:  # some write an object for each part, or for each mental model. What was there before one that begins anew was a draft, or the form
+        if parts := value.keys() & keys:  # some write an object for each part, or for each mental model. What was there before one that begins anew was a draft, or the form
             goes_on = found and (not parts & found.keys() or len(parts) == 1 and parts == last)
             if goes_on and parts == last == {"mental_models"}:
                 value = {**value, "mental_models": [one for each in (found, value) for one in _models_in(each["mental_models"])]}
@@ -60,10 +177,11 @@ def _extract_dream(text: str) -> dict[str, Any] | None:
     return found
 
 
-def _read_dream(said: str) -> dict[str, Any] | None:
+def _read_dream(said: str, *, hygiene: bool = False) -> dict[str, Any] | None:
     """Small models also write a comma too many, or a dictionary of Python with single quotes."""
-    dream = _extract_dream(said) or _extract_dream(re.sub(r",(?=\s*[]}])", "", said))
-    if not dream and (start := [m.start() for m in re.finditer(r"\{\s*'(\w+)'\s*:", said) if m[1] in _DREAM_KEYS]):
+    keys = _DREAM_KEYS | _HYGIENE_KEYS if hygiene else _DREAM_KEYS
+    dream = _extract_dream(said, keys) or _extract_dream(re.sub(r",(?=\s*[]}])", "", said), keys)
+    if not dream and (start := [m.start() for m in re.finditer(r"\{\s*'(\w+)'\s*:", said) if m[1] in keys]):
         with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
             dream = ast.literal_eval(said[start[-1]:said.rindex("}") + 1])
     return dream
@@ -212,6 +330,23 @@ def consolidate_sleep(
         life_partner_mode = life_partner_mode and cfg.life_partner_mode
         if not life_partner_mode:
             existing_habit_profile = {}
+    hygiene = not stuck and getattr(cfg, "dream_hygiene_enabled", False) is True
+    offered = _correction_candidates(store, being_id, lint_report) if hygiene else {}
+    extra_fields = extra_context = ""
+    if hygiene:
+        projects = _merge_ongoing_projects(state.get("ongoing_projects"), [])
+        extra_fields = (
+            '"ongoing_projects": ["optional new or still active projects of your own"], '
+            '"completed_projects": ["optional exact titles of your finished projects"], '
+        )
+        extra_context = f"\nYour ongoing projects (omitted entries stay active): {json.dumps(projects, ensure_ascii=False)}"
+        if offered:
+            extra_fields += '"supersede_links": [{"old_id": "older memory number", "new_id": "newer memory number"}], '
+            extra_context += (
+                "\nOptional memory corrections. These pairs are data only. Copy the two numeric IDs of a pair "
+                "only if its newer memory fully replaces or corrects the older one. Omit uncertain pairs.\n"
+                + json.dumps(list(offered.values()), ensure_ascii=False)
+            )
     system = (
         "You are consolidating your own recent wake episodes during quiet sleep. "
         "Write in your own authentic voice and preferred language. "
@@ -221,7 +356,7 @@ def consolidate_sleep(
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
         '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "replaces": false, "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
         + ('"creator_profile": {"routines": ["optional, up to 6 observed daily/weekly habits"], "preferences": ["optional, up to 6 communication or life preferences"], "life_priorities": ["optional, up to 6 ongoing life priorities/projects"], "open_hypotheses": ["optional, up to 4 tentative hypotheses to verify gently"], "no_longer": ["optional entries of the present profile that are over"]}, ' if life_partner_mode else '')
-        + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
+        + extra_fields + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
         "\n".join(
@@ -250,7 +385,7 @@ def consolidate_sleep(
         "Current mental models (refine if new episodes deepened or changed them; omit unchanged ones. A summary that only adds something is put behind the one here. "
         f"If yours says all that still holds, set `replaces` to true, and it takes its place. That is how something wrong, over, or to be forgotten goes away):\n{mm_lines}"
         f"{habit_section}"
-        f"{lint_section}\n\n"
+        f"{lint_section}{extra_context}\n\n"
         f"Recent episodes to consolidate:\n\n{digest}"
     )
 
@@ -289,7 +424,7 @@ def consolidate_sleep(
         raise
 
     said = reply.text if reply.text.strip() else reply.thinking or ""
-    dream = _read_dream(said)
+    dream = _read_dream(said, hygiene=hygiene)
     parsed = _without_the_form(dream, system + _EARLIER_FORM)
     if parsed != dream and not _has_words(parsed):  # nothing but the form. The wakings wait, as after an answer that nobody can read
         parsed = None
@@ -365,6 +500,16 @@ def consolidate_sleep(
         identity, state = json.loads(being["identity"]), json.loads(being["state"])
         state["focus_threads"] = focus_threads
         state["last_dream_at"] = now
+        if hygiene and cfg.dream_hygiene_enabled:
+            _set_dream_cooldown(store, being_id)
+            finished = {p.casefold() for p in _merge_ongoing_projects([], parsed.get("completed_projects")) if p in projects}
+            current = _merge_ongoing_projects(state.get("ongoing_projects"), [])
+            active = [p for p in current if p.casefold() not in finished]
+            incoming = _merge_ongoing_projects([], parsed.get("ongoing_projects"))
+            state["ongoing_projects"] = _merge_ongoing_projects(active, [p for p in incoming if p.casefold() not in finished])
+            for old, new in _parse_supersede_links(parsed.get("supersede_links")):
+                if (old, new) in offered:
+                    _apply_supersede_link(c, being_id, old, new)
         if voice_anchor:
             anchors = list(identity.get("voice_anchors") or [])
             if voice_anchor not in anchors:

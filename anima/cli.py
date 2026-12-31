@@ -156,6 +156,8 @@ def cmd_say(args: argparse.Namespace) -> int:
         bid = target["id"]
         before_ids = {m["id"] for m in w.conversation(bid, limit=100)}
         res = w.handle_creator_input(text, being_id=bid, channel="cli", wake_async=False)
+        if res.get("task_receipt"):
+            print(res["task_receipt"]["ack"])
         if res.get("reply"):
             print(res["reply"])
             return 0 if res.get("ok") else 1

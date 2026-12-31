@@ -27,6 +27,9 @@ except ImportError:  # Windows
 log = logging.getLogger("anima.config")
 
 
+OPENCODE_GO_URL = "https://opencode.ai/inference/go"
+
+
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "splash": {
         "kind": "openai",
@@ -89,6 +92,15 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.openai.com/v1",
         "fallback_urls": [],
         "api_key_env": "OPENAI_API_KEY",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+    "opencode_go": {
+        "kind": "opencode_go",
+        "base_url": OPENCODE_GO_URL,
+        "fallback_urls": [],
+        "api_key_env": "OPENCODE_GO_API_KEY",
         "local": False,
         "timeout": 180,
         "max_tokens": 4096,
@@ -251,6 +263,8 @@ class Config:
     telegram_voice_receipt: str = ""
     web_voice_receipts: list[str] = field(default_factory=list)
     # Proactive Life Partner, Connectors, Dedicated Email, Federation, MCP & Subagents
+    task_routing_enabled: bool = False
+    dream_hygiene_enabled: bool = False
     life_partner_mode: bool = True
     user_timezone: str = ""                       # optional IANA timezone e.g. Europe/Kyiv (empty = system local)
     morning_briefing_enabled: bool = True
@@ -551,6 +565,8 @@ class Config:
             "telegram_chat_id": self.telegram_chat_id,
             "telegram_voice_receipt": self.telegram_voice_receipt,
             "web_voice_receipts": self.web_voice_receipts,
+            "task_routing_enabled": bool(self.task_routing_enabled),
+            "dream_hygiene_enabled": bool(self.dream_hygiene_enabled),
             "life_partner_mode": bool(self.life_partner_mode),
             "user_timezone": str(self.user_timezone or ""),
             "morning_briefing_enabled": bool(self.morning_briefing_enabled),
@@ -737,7 +753,7 @@ class Config:
                     "google_tts_api_key", "google_tts_api_key_2", "google_tts_api_key_3", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
                     "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt", "web_voice_receipts",
-                    "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
+                    "task_routing_enabled", "dream_hygiene_enabled", "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
                     "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
                     "email_channel_enabled", "email_imap_host", "email_imap_port",

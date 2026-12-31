@@ -11,6 +11,7 @@ import mimetypes
 import queue
 import re
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -32,7 +33,7 @@ from ..providers.base import parse_model_spec
 from ..store import parse_row_id
 from ..timezones import find_zone
 from ..tools.connectors import needs_a_shell
-from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
+from ..tools.documents import MAX_STATIC_IMAGE_BYTES, encode_rfc5987_header_value, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
 from . import catalog, connections
 
@@ -75,6 +76,8 @@ def _would_do_nothing(data: dict[str, Any], world: World) -> str:
         found: Any = None
         with suppress(Exception):  # no model behind the colon, or what the server says
             provider = parse_model_spec(embedder).provider
+            if provider == "opencode_go":
+                return "The OpenCode Go connection is for chat models only."
             # Without a provider that is known here it is looked for on Unsloth Studio, and only that can tell whether he means it. But it cannot be asked yet
             # if its address or its key comes with this very save.
             sure = ":" in embedder or provider != "unsloth" or provider in {**(data.get("provider_urls") or {}), **(data.get("api_keys") or {})}
@@ -103,7 +106,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if save_as:
-                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(save_as, safe='')}")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encode_rfc5987_header_value(save_as)}")
             self.send_header("Content-Security-Policy", CSP)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
@@ -300,6 +303,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 world.config.refresh()
                 beings = world.list_beings()
                 for being in beings:
+                    being["display_status"] = world.display_status(being)
                     being["newest_letter"] = world.store.query_one(
                         "SELECT MAX(id) AS id FROM messages WHERE sender_id = ? AND recipient_id = 'creator'", (being["id"],))["id"]
                 self._send_json({
@@ -332,6 +336,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "telegram_stranger": telegram.stranger if telegram else "",
                     "beings": beings,
                     "animals": world.animals.list_animals(),
+                    "task_routing_enabled": world.config.task_routing_enabled,
+                    "dream_hygiene_enabled": world.config.dream_hygiene_enabled,
                     "life_partner_mode": bool(world.config.life_partner_mode),
                     "user_timezone": str(world.config.user_timezone or ""),
                     "morning_briefing_enabled": bool(world.config.morning_briefing_enabled),
@@ -500,13 +506,15 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     revision = now()
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
-                    while True:
+                    while not world.closing.is_set():
                         try:
                             evt = q.get(timeout=5.0)
                             chunk = f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except queue.Empty:
+                            if world.closing.is_set():
+                                break
                             current = now()
                             if current != revision:
                                 revision = current
@@ -516,6 +524,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
+                except sqlite3.ProgrammingError:
+                    if not world.closing.is_set():
+                        raise
                 finally:
                     world.unsubscribe(q)
                 return
@@ -540,7 +551,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             # In particular the JSON string "false" is truthy in Python.
             flags = {"enabled", "async", "paused", "apply_all", "open_browser", "require_all_images", "allow_private", "sync"}
             if path == "/api/settings":
-                flags.update({"web_enabled", "server_mode", "lora_auto_monthly", "life_partner_mode",
+                flags.update({"task_routing_enabled", "dream_hygiene_enabled", "web_enabled", "server_mode", "lora_auto_monthly", "life_partner_mode",
                               "morning_briefing_enabled", "life_checkin_enabled", "connectors_enabled",
                               "email_channel_enabled", "email_triage_enabled", "federation_enabled"})
             if any(not isinstance(data[key], bool) for key in flags & data.keys()):
@@ -719,6 +730,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             if path == "/api/message":
                 text = str(data.get("text") or "")
+                idem = None
+                if (header := getattr(self, "headers", {}).get("Idempotency-Key")) is not None:
+                    if not header.strip() or len(header) > 256 or is_creator_command(text.strip()):
+                        self._send_json({"ok": False, "error": "A valid key applies only to ordinary messages."}, 400)
+                        return
+                    from ..core.tasks import IdempotencyLedger
+
+                    idem = (hashlib.sha256(header.strip().encode()).hexdigest(), IdempotencyLedger.payload_sha256(data))
                 being_id = str(data.get("being_id", "primary"))
                 if not world.get_being(being_id):
                     self._send_json({"ok": False, "error": "Target being not found."}, 404)
@@ -769,11 +788,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         wake_async=wake_async,
                         attachments=attachments or None,
                         pending_downloads=pending or None,
+                        idempotency=idem,
                         seen_keys=(f"web_sent:{str(data['sent_id'])[:80]}",) if data.get("sent_id") else (),
                     )
                 except DuplicateCommand:
                     res = {"ok": True, "duplicate": True, "being_id": being_id}
-                self._send_json(res, 200 if res.get("ok") else 400)
+                self._send_json(res, 200 if res.get("ok") else res.get("http_status", 400))
                 return
 
             if path == "/api/model":
@@ -1005,6 +1025,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         changed = True
                     if isinstance(data.get("telegram_chat_id"), str):
                         world.config.telegram_chat_id = data["telegram_chat_id"].strip()
+                        changed = True
+                    if "task_routing_enabled" in data:
+                        world.config.task_routing_enabled = data["task_routing_enabled"]
+                        changed = True
+                    if "dream_hygiene_enabled" in data:
+                        world.config.dream_hygiene_enabled = data["dream_hygiene_enabled"]
                         changed = True
                     if "life_partner_mode" in data:
                         world.config.life_partner_mode = bool(data["life_partner_mode"])

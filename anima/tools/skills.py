@@ -8,7 +8,9 @@ to the current conversation, trigger, or active focus threads.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import posixpath
 import re
 import stat
 import tempfile
@@ -25,6 +27,41 @@ _SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?")
 WAKE_WORDS = {"creator", "schedule", "manual", "birth", "being", "peer", "briefing", "life", "checkin", "urgent", "signal"}
 _LETTER = r"[a-z0-9\u00df-\u024f\u0400-\u04ff]"  # of a script that has spaces between words
 MAX_SKILL_BYTES = 64_000
+
+
+def skill_body_sha256(body: str) -> str:
+    """Return the actual SHA-256 hex digest of a skill body (never trusts frontmatter metadata)."""
+    return hashlib.sha256(str(body or "").encode("utf-8")).hexdigest()
+
+
+def is_skill_path(rel_path: str, *, room_root: Path | None = None) -> bool:
+    """Return True if `rel_path` targets `skills/` or `.versions/skills/` in any traversal or symlink form."""
+    raw = str(rel_path or "").strip().replace("\\", "/")
+    if not raw or "\x00" in raw:
+        return False
+    norm = posixpath.normpath(raw.lstrip("/"))
+    if norm.casefold().startswith("room/"):
+        norm = posixpath.normpath(norm[5:].lstrip("/"))
+    low = norm.casefold()
+    if low == "skills" or low.startswith("skills/"):
+        return True
+    if low == ".versions/skills" or low.startswith(".versions/skills/"):
+        return True
+    if room_root is not None:
+        try:
+            root_real = os.path.realpath(str(room_root))
+            target_real = os.path.realpath(os.path.join(root_real, norm))
+            for protected in (
+                os.path.realpath(os.path.join(root_real, "skills")),
+                os.path.realpath(os.path.join(root_real, ".versions", "skills")),
+            ):
+                t_cf = target_real.casefold()
+                p_cf = protected.casefold()
+                if t_cf == p_cf or t_cf.startswith(p_cf + os.sep):
+                    return True
+        except OSError:
+            return False
+    return False
 
 
 def _validate_slug(slug: str) -> str:
@@ -246,10 +283,12 @@ class SkillManager:
             "status": "active",
             "updated_at": utc_now(),
         }
-        self._publish(clean, target, _render_skill(meta, body))
+        rendered = _render_skill(meta, body)
+        self._publish(clean, target, rendered)
         return {
             "slug": clean,
             "path": f"skills/{clean}.md",
+            "body_sha256": skill_body_sha256(_parse_frontmatter(rendered)[1]),
             **meta,
         }
 
@@ -300,6 +339,7 @@ class SkillManager:
                 "status": status,
                 "updated_at": str(meta.get("updated_at") or ""),
                 "size_bytes": st.st_size,
+                "body_sha256": skill_body_sha256(body),
             })
         out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
         return out
@@ -320,6 +360,7 @@ class SkillManager:
             "tags": list(meta.get("tags") or []),
             "status": str(meta.get("status") or "active"),
             "updated_at": str(meta.get("updated_at") or ""),
+            "body_sha256": skill_body_sha256(body),
             "content": body,
         }
 

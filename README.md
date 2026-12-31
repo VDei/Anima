@@ -242,6 +242,8 @@ anima ui
 
 ## Switching Models & Dual-Circuit Setup
 
+To use an OpenCode Go subscription, find **OpenCode Go** in **Settings → Connections**, check and save the API key, then open the model picker. Choose a compatible model and an optional reasoning effort. Anima checks the public catalog again before sending a request. Models must support tools and explicitly declare `training=false`. This connection is for chat. The OpenCode CLI has its own sign-in.
+
 You can configure three model roles independently per being or for the entire home:
 
 | Role | Purpose | Chat / Telegram Command | CLI Command |
@@ -363,6 +365,15 @@ With Server Mode on, which is the default, she has a shell under your user accou
 
 Ask a resident to “Prepare a report in two steps, draft and proofread. Check the totals against the ledger before marking it complete.” She can use `task_control` to save those steps and a completion criterion. On the next waking she can select the task with `work`, record a finished step with `update`, or ask you for an outstanding detail and use `wait_external`. Include the task number when answering, for example “Task #2 has a budget of €30.” Ordinary conversation leaves the retry budget alone.
 
+In **Settings → General**, these two options start off and work independently of Life Partner mode.
+
+- **Track tasks from direct messages** recognises requests in English, Ukrainian and Polish in the web chat, CLI and direct Telegram text. Try “Підготуй звіт про продажі”, then use the returned number in “#2 додай таблицю”. To cancel a native background job, use its own job number in “Cancel job 12”.
+- **Review ongoing projects during dreams** lets the resident keep track of unfinished projects, link corrections to earlier memories and space out automatic dreams.
+
+A resident can pass `parent_task_id` to `background_task` or `cli_agent`. Finishing the job releases that dependency. The resident decides what to do next. To revisit an archived request she can call `task_control` with `action="recover"`, `episode_id` and a title. The default is a preview. Setting `apply=true` saves the task. For a timed event, `event_set` takes a stable `event_id`, an ISO 8601 `starts_at` with UTC offset and optional `lead_minutes`. Reuse the ID to reschedule. Use `event_list` or `event_cancel` to review or cancel it.
+
+Clients sending an ordinary letter to `POST /api/message` can set `Idempotency-Key`. Repeating the same JSON with the same key returns the saved delivery receipt. A different payload under that key returns HTTP 409. This cache holds the last 500 keyed deliveries. Slash commands keep their own confirmation rules.
+
 ### Agent CLIs
 
 A resident can hand a self-contained task to an installed CLI, continue her own work or sleep, then review the result. She chooses whether to delegate and names the agent. The program runs under the account that runs Anima and uses its own sign-in and quota. For example, `anima chatgpt connect` sets up a model for the home. Codex CLI needs its own sign-in.
@@ -470,6 +481,7 @@ The Python suite covers the home, memory, providers, integrations, background wo
 | Area | Test file |
 |---|---|
 | Task progress, retries and recovery | [test_continuity_runtime.py](tests/test_continuity_runtime.py) |
+| Owner messages, schedules and archived requests | [test_autonomy_runtime.py](tests/test_autonomy_runtime.py) |
 | Delegating jobs to external programs | [test_cli_agents.py](tests/test_cli_agents.py) |
 | Social visits and memory attribution | [test_social_visits_and_attribution.py](tests/test_social_visits_and_attribution.py) |
 | Monitors, proactive waking and approvals | [test_monitors_proactive_approvals.py](tests/test_monitors_proactive_approvals.py) |

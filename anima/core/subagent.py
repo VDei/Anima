@@ -23,6 +23,7 @@ from ..tools.output_buffer import OutputBuffer
 from ..tools.registry import ToolContext, available_tools, execute_tool, not_done
 from .charter import _wake_time
 from .episode import _shorten, _was_cut, _was_spoiled
+from .tasks import TaskContinuityManager
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -74,6 +75,8 @@ class SubagentRunner:
     def __init__(self, world: "World") -> None:
         self.world = world
         self.store: Store = world.store
+        self._continuity = TaskContinuityManager(self.store)
+        self._reconciled = False
         self._guard = threading.Lock()
         self._cancel_events: dict[int, threading.Event] = {}
         self._threads: dict[int, threading.Thread] = {}
@@ -84,6 +87,9 @@ class SubagentRunner:
         The daemon runs this on startup and during heartbeats. CLI worlds do not.
         """
         with self.store.tx() as c:
+            if not self._reconciled:
+                self._continuity.reconcile_native_jobs(c)
+                self.store.after_commit(lambda: setattr(self, "_reconciled", True))
             rows = c.execute("SELECT id FROM background_tasks WHERE mode != 'cli' AND status IN ('queued','running')").fetchall()
             return sum(self._recover_if_orphaned(c, row["id"]) for row in rows)
 
@@ -99,12 +105,12 @@ class SubagentRunner:
             lock.release()
             lock.path.unlink(missing_ok=True)
 
-    @staticmethod
-    def _interrupt(c, task_id: int, reason: str) -> bool:
+    def _interrupt(self, c, task_id: int, reason: str) -> bool:
         if c.execute(
             "UPDATE background_tasks SET status='interrupted', ended_at=?, error=? WHERE id=? AND status IN ('queued','running')",
             (utc_now(), reason, task_id),
         ).rowcount:
+            self._continuity.finish_native_job(c, task_id)
             c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (task_id,))
             return True
         return False
@@ -177,6 +183,7 @@ class SubagentRunner:
         goal: str,
         mode: str = "research",
         parent_episode_id: int | None = None,
+        parent_task_id: int | None = None,
         max_steps: int | None = None,
         notify_when_done: bool = False,
         notify_existing: bool = False,
@@ -206,6 +213,7 @@ class SubagentRunner:
                     for same in matches:
                         if self._recover_if_orphaned(c, same["id"]):
                             continue
+                        self._continuity.attach_parent(being_id, parent_task_id, same["id"], "background_task")
                         told = (notify_when_done or notify_existing) and c.execute(
                             "UPDATE background_tasks SET notify_when_done=1 WHERE id=? AND notify_when_done=0", (same["id"],),
                         ).rowcount
@@ -225,6 +233,7 @@ class SubagentRunner:
                         (being_id, parent_episode_id, clean_goal, clean_mode, step_limit, 1 if notify_when_done else 0, now),
                     )
                     task_id = int(cur.lastrowid)
+                    self._continuity.attach_parent(being_id, parent_task_id, task_id, "background_task")
                     # Own the task before its queued row becomes visible to recovery.
                     lock = self.world.task_lock(task_id)
                     if not lock.acquire():
@@ -284,36 +293,44 @@ class SubagentRunner:
                     "UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=? AND status='queued'",
                     (utc_now(), str(exc)[:500], task_id),
                 )
+                self._continuity.finish_native_job(c, task_id)
             raise
         return run()
 
+    def cancel_owner_job(self, jid: str, *, being_id: str) -> dict[str, Any]:
+        """Only native IDs addressed to this resident can be cancelled here."""
+        if not being_id or not re.fullmatch(r"[1-9][0-9]{0,18}", str(jid)) or int(jid) > 2**63 - 1:
+            return {"ok": False, "error": "Native job ID required."}
+        return self._cancel(int(jid), being_id=being_id, notify=True)
+
     def cancel(self, task_id: int, *, being_id: str | None = None) -> dict[str, Any]:
-        if being_id:
-            owner = self.store.query_one("SELECT id FROM background_tasks WHERE id = ? AND being_id = ?", (int(task_id), being_id))
-            if not owner:
-                return {"ok": False, "error": f"Task #{task_id} not found."}
-        with self._guard:
-            ev = self._cancel_events.get(int(task_id))
-            if ev:
-                ev.set()
-        now = utc_now()
+        return self._cancel(int(task_id), being_id=being_id, notify=not being_id)
+
+    def _cancel(self, task_id: int, *, being_id: str | None, notify: bool) -> dict[str, Any]:
+        # A creator command may run within the durable inbound-message transaction.
+        # Do not signal a worker or take its guard until that transaction commits.
+        def stopped() -> None:
+            with self._guard:
+                ev = self._cancel_events.get(task_id)
+                if ev:
+                    ev.set()
+            if notify:
+                self._deliver_notice(task_id)
+            self.world.publish("subagent_updated", {"id": task_id, "status": "cancelled"})
+
         with self.store.tx() as c:
-            cur = c.execute(
-                "UPDATE background_tasks SET status = 'cancelled', ended_at = ? "
-                "WHERE id = ? AND status IN ('queued', 'running')",
-                (now, int(task_id)),
-            )
-            if cur.rowcount and not being_id:  # her creator has stopped it, and she may be waiting for the report
-                c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (int(task_id),))
-        if cur.rowcount == 0:
-            row = self.store.query_one("SELECT status FROM background_tasks WHERE id = ?", (int(task_id),))
+            row = c.execute("SELECT status FROM background_tasks WHERE id=? AND (? IS NULL OR being_id=?)",
+                            (task_id, being_id, being_id)).fetchone()
             if not row:
                 return {"ok": False, "error": f"Task #{task_id} not found."}
-            return {"ok": False, "error": f"Task #{task_id} is already '{row['status']}'."}
-        if not being_id:
-            self._deliver_notice(int(task_id))
-        self.world.publish("subagent_updated", {"id": int(task_id), "status": "cancelled"})
-        return {"ok": True, "id": int(task_id), "status": "cancelled"}
+            if row["status"] not in ("queued", "running"):
+                return {"ok": False, "error": f"Task #{task_id} is already '{row['status']}'."}
+            c.execute("UPDATE background_tasks SET status='cancelled', ended_at=? WHERE id=?", (utc_now(), task_id))
+            self._continuity.finish_native_job(c, task_id)
+            if notify:
+                c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (task_id,))
+            self.store.after_commit(stopped)
+        return {"ok": True, "id": task_id, "status": "cancelled"}
 
     def cancel_all(self, *, shutdown: bool = False) -> None:
         """A service stop interrupts unfinished work. Explicit cancellation stays silent."""
@@ -333,6 +350,8 @@ class SubagentRunner:
                         "WHERE id=? AND status IN ('queued','running')",
                         [(utc_now(), tid) for tid in ids],
                     )
+                    for tid in ids:
+                        self._continuity.finish_native_job(c, tid)
         for th in threads:
             if th is not threading.current_thread():
                 th.join(timeout=1.0)
@@ -559,7 +578,9 @@ class SubagentRunner:
                 )
                 if not claimed.rowcount:
                     status = "cancelled"
-                elif status != "cancelled":
+                else:
+                    self._continuity.finish_native_job(c, task_id)
+                if status != "cancelled":
                     if status == "done" and len(final_text) > 450:
                         try:
                             from ..tools.documents import write_private_bytes

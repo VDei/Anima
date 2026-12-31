@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from ..core.being import POSITION_HISTORY, one_key
 from ..store import Store, utc_now
-from .embeddings import EmbeddingClient, dense_cosine
+from .embeddings import EmbeddingClient, _cosine_with_norm
 
 log = logging.getLogger("anima.memory")
 
@@ -77,6 +77,9 @@ def _recency_reinforcement_factor(
     acc = max(0, int(access_count or 0))
     half_life = (21.0 + 14.0 * imp) * (1.0 + 0.35 * math.log1p(acc))
     return 0.65 + 0.35 * (0.5 ** (age_days / half_life))
+
+
+_SOURCE_RANK = {"memory": 0, "note": 1, "position": 2, "mental_model": 3}
 
 
 def _tokenize_hybrid(text: str, weigh: Callable[[str], float] = lambda word: 1) -> Counter[str]:
@@ -551,23 +554,21 @@ class MemoryEngine:
     def _resolve_latest_memory(self, being_id: str, start_id: int) -> dict[str, Any] | None:
         """Follow `superseded_by` chain safely (cycle-guarded) to the active correction."""
         visited: set[int] = set()
-        cur_id: int | None = int(start_id)
-        latest: dict[str, Any] | None = None
+        cur_id = int(start_id)
         while cur_id not in visited:
             visited.add(cur_id)
             row = self.store.query_one(
                 "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
-                "FROM memories WHERE id = ? AND being_id = ?",
+                "FROM memories WHERE id = ? AND being_id = ? AND archived = 0",
                 (cur_id, being_id),
             )
             if row is None:
-                break
-            latest = row
+                return None
             nxt = row.get("superseded_by")
             if not nxt:
-                break
+                return row
             cur_id = int(nxt)
-        return latest
+        return None  # Older data can contain a cycle, where no record is current.
 
     def index_letters(self, count: int = 2000) -> bool:
         """Add letters from before there was an index for them, the newest first. False if none is left."""
@@ -729,12 +730,13 @@ class MemoryEngine:
             placeholders = ",".join("?" for _ in missing)
             pool.extend(self.store.query(
                 f"SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
-                f"FROM memories WHERE being_id = ? AND id IN ({placeholders})",
+                f"FROM memories WHERE being_id = ? AND archived = 0 AND id IN ({placeholders})",
                 (being_id, *missing),
             ))
 
         vectors = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
-        likeness = {mid: dense_cosine(q_dense, vector) for mid, vector in vectors.items()}
+        query_norm = math.sqrt(sum(x * x for x in q_dense)) if q_dense else 0.0
+        likeness = {mid: _cosine_with_norm(q_dense, query_norm, vector) for mid, vector in vectors.items()}
         # For such a model any two texts are somewhat alike, so only what goes beyond that says something about a memory.
         usual = sorted(likeness.values())[len(likeness) // 2] if len(likeness) > 20 else 0.0
 
@@ -857,7 +859,7 @@ class MemoryEngine:
                 if nscore > 0.12:
                     strong_note_hits.append((nrow, nscore))
 
-        strong_note_hits.sort(key=lambda hit: hit[1], reverse=True)
+        strong_note_hits.sort(key=lambda hit: (-hit[1], int(hit[0]["id"])))
         ids_by_title = {one_key(n["title"]): n["id"] for n in self.store.query(
             "SELECT id, title FROM notes WHERE being_id = ?", (being_id,))} if strong_note_hits else {}
         for parent_note, parent_score in strong_note_hits[:3]:
@@ -919,7 +921,7 @@ class MemoryEngine:
                     "score": round(mscore, 4),
                 })
 
-        results.sort(key=lambda item: item["score"], reverse=True)
+        results.sort(key=lambda item: (-item["score"], _SOURCE_RANK.get(str(item.get("source") or ""), 9), int(item.get("id") or 0)))
         top = results[:limit]
         for hit in top if places > 1 else ():  # she asked for the surgery, and got only the line about its last bill
             if hit["source"] == "note" and hit["id"] in diaries:

@@ -47,6 +47,7 @@ from .charter import (
 )
 from .plans import left_out, own_words, restates, says_again, time_words, with_hour
 from .tasks import TaskContinuityManager, detect_infra_error
+from .scheduled_events import ScheduledEventManager
 
 log = logging.getLogger("anima.episode")
 
@@ -168,6 +169,113 @@ def _drain_mid_episode_messages(
     return rows, images, has_voice
 
 
+def _last_wake_end(store: Store, being_id: str, before: int = 2**63 - 1) -> str:
+    row = store.query_one(
+        "SELECT ended_at FROM episodes WHERE being_id=? AND id<? AND trigger!='dream' "
+        "AND status IN ('done','failed') AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (being_id, before),
+    )
+    return str(row["ended_at"] or "") if row else ""
+
+
+def _inspected_message_image_ids(store: Store, being_id: str, *, limit: int = 30) -> set[int]:
+    """Return message IDs whose images were already inspected in recent episodes."""
+    ids: set[int] = set()
+    rows = store.query(
+        "SELECT messages FROM episodes WHERE being_id = ? AND trigger != 'dream' ORDER BY id DESC LIMIT ?",
+        (being_id, max(1, int(limit))),
+    )
+    for row in rows:
+        try:
+            msgs = json.loads(row.get("messages") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        pending = {}
+        attached = set()
+        observed = False
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "user" and msg.get("text") == VISUAL_OBSERVATION:
+                observed = True
+            if msg.get("role") == "assistant":
+                if observed:
+                    ids.update(attached)
+                pending.clear()
+                attached.clear()
+                observed = False
+                for call in msg.get("tool_calls") or []:
+                    if not isinstance(call, dict) or call.get("name") != "view_message_image":
+                        continue
+                    try:
+                        mid = int((call.get("arguments") or {}).get("message_id") or 0)
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    if mid > 0 and call.get("id"):
+                        pending[call["id"]] = mid
+                    elif mid > 0 and "id" not in call:  # pre-checkpoint archive
+                        ids.add(mid)
+            elif msg.get("role") == "tool":
+                mid = pending.pop(msg.get("tool_call_id"), None)
+                if mid and not msg.get("failed", not_done(str(msg.get("content") or ""))):
+                    attached.add(mid)
+    return ids
+
+
+_EXIT_SELF_RE = re.compile(
+    r"(?:^|[.!…]\s+)(?:"
+    r"i(?:['’]m|\s+am)\s+(?:leaving(?:\s+the\s+(?:room|chat))?|signing\s+off|heading\s+out|"
+    r"stepping\s+away|going\s+to\s+leave)(?:\s+(?:now|for\s+now))?|"
+    r"(?:я\s+)?(?:вже\s+)?(?:виходжу|піду|пішов|пішла|залишаю\s+(?:кімнату|чат|зал))|"
+    r"(?:wychodzę|uciekam|kończę\s+rozmowę)"
+    r")(?=$|[,!.…])",
+    re.IGNORECASE,
+)
+_FAREWELL_RE = re.compile(
+    r"(?:^|[.!…]\s+)(?:"
+    r"bye|goodbye|see\s+you|take\s+care|farewell|good\s+night|"
+    r"бувай(?:те)?|до\s+зустрічі|до\s+побачення|гарного\s+(?:дня|вечора)|на\s+добраніч|па-?па|"
+    r"do\s+zobaczenia|pa|dobranoc|trzymaj\s+się"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_exit_intent(messages: list[dict[str, Any]]) -> dict[str, bool]:
+    """Detect whether recent assistant outbound messages declare leaving a visit/session.
+
+    Returns flags:
+    - `explicit_exit`: resident explicitly announced leaving
+    - `double_farewell`: two consecutive farewell turns without `?` and without new inbound
+    - `should_exit`: True when either condition holds
+    """
+    explicit = False
+    consecutive_farewells = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        text = str(msg.get("text") or "").strip()
+        if role == "user":
+            consecutive_farewells = 0
+            explicit = False
+            continue
+        if role != "assistant" or not text:
+            continue
+        statement = "?" not in text and "？" not in text
+        explicit = statement and bool(_EXIT_SELF_RE.search(text))
+        if statement and _FAREWELL_RE.search(text):
+            consecutive_farewells += 1
+        else:
+            consecutive_farewells = 0
+    double_fw = consecutive_farewells >= 2
+    return {
+        "explicit_exit": explicit,
+        "double_farewell": double_fw,
+        "should_exit": explicit or double_fw,
+    }
+
+
 _REPLAYABLE_TOOLS = frozenset({"message_creator", "task_control", "sleep"})
 
 
@@ -178,9 +286,22 @@ def _operation_id(name: str, arguments: dict[str, Any]) -> str:
 
 
 def _format_mid_episode_inbox(
-    rows: list[dict[str, Any]], zone: Any = None, *, include_image_hints: bool = True,
+    rows: list[dict[str, Any]],
+    zone: Any = None,
+    *,
+    include_image_hints: bool = True,
+    context_label: str = "",
 ) -> str:
-    lines = [INBOX_HEADER]
+    if context_label:
+        ctx_name = str(context_label).strip().capitalize()
+        header = (
+            f"({ctx_name}) New message(s) arrived from the creator while you are working — "
+            "reply briefly via `message_creator` right away if appropriate, incorporate any instructions, "
+            "and continue your current task without losing context or session:"
+        )
+    else:
+        header = INBOX_HEADER
+    lines = [header]
     for m in rows:
         stype = str(m.get("sender_type") or "")
         if stype == "creator":
@@ -405,6 +526,7 @@ def _upgrade_turn(
             pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
             birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
             task_context=TaskContinuityManager(store).render_for_context(bid),
+            last_wake_ended_at=_last_wake_end(store, bid, running["id"]),
         )
     return resume
 
@@ -884,6 +1006,15 @@ def run_episode(
         included_signal_ids: list[int] = []
         first_trigger = trigger
 
+        event_context, due_events = ScheduledEventManager(store).wake_context(being_id, datetime.now(timezone.utc))
+        if due_events and first_trigger in {"birth", "schedule"} and not unread:
+            resume["scheduled_checks"] = due_events
+        projects = state.get("ongoing_projects") if config.dream_hygiene_enabled else []
+        project_context = ("## Ongoing projects\n" + "\n".join(f"- {p}" for p in projects[:8])) if projects else ""
+        inspected = (_inspected_message_image_ids(store, being_id)
+                     if any(_inbox_images(m) for m in recent_conversation) else set())
+        last_end = _last_wake_end(store, being_id)
+
         def compose(
             letters: list[dict[str, Any]], signals: list[dict[str, Any]], shown: list[int], *, history: bool = True, memories: bool = True,
         ) -> str:
@@ -908,7 +1039,11 @@ def run_episode(
                 relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
-                task_context=TaskContinuityManager(store).render_for_context(being_id) if memories else "",
+                task_context="\n\n".join(filter(None, (
+                    TaskContinuityManager(store).render_for_context(being_id), event_context, project_context,
+                ))) if memories else "",
+                last_wake_ended_at=last_end,
+                inspected_images=inspected,
             ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
                  "but the model may refuse that as well." + ("" if plan else " Your plan stays as it is if you name no other.")
                  + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough
@@ -1396,7 +1531,24 @@ def run_episode(
     task_mgr = TaskContinuityManager(store)
     # Persist attribution with each tool result, including across a process restart.
     def track_attempt(name: str, arguments: dict[str, Any], action: str, result: str, failed: bool) -> None:
+        if name in {"background_task", "cli_agent"} and action == "start" and arguments.get("parent_task_id"):
+            try:
+                job = json.loads(result)
+                parent = str(int(arguments["parent_task_id"]))
+            except (TypeError, ValueError):
+                return
+            if isinstance(job, dict) and (job.get("ok") or job.get("status") in {"queued", "running", "done"}):
+                resume.get("attempts", {}).pop(parent, None)
+            return
         if name == "task_control":
+            if action == "link_job":
+                try:
+                    link = json.loads(result)
+                except ValueError:
+                    return
+                if link.get("ok"):
+                    resume.get("attempts", {}).pop(str(link["task"]["id"]), None)
+                return
             if action not in {"work", "start", "resume", "update", "complete", "wait_external", "cancel"}:
                 return
             resume.pop("related_task", None)
@@ -1709,6 +1861,14 @@ def run_episode(
                                   [(mid, episode_id) for mid in resume.get("return_letters", [])])
                     c.executemany("UPDATE life_signals SET episode_id=NULL WHERE id=? AND episode_id=? AND consumed_at IS NULL",
                                   [(sid, episode_id) for sid in resume.get("return_signals", [])])
+                # read_episode_id is a temporary reservation. Save only durable
+                # IDs of creator letters actually acknowledged by this reply.
+                accepted = [r["id"] for r in c.execute(
+                    "SELECT id FROM messages WHERE read_episode_id=? AND sender_type='creator' "
+                    "AND recipient_id=? ORDER BY id", (episode_id, being_id),
+                )]
+                if accepted:
+                    resume.setdefault("creator_letter_ids", []).extend(accepted)
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 alerts = [row["id"] for row in c.execute("SELECT id FROM life_signals WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))]
@@ -1790,7 +1950,13 @@ def run_episode(
                 with store.tx() as c:
                     new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id, episode_id)
                     if new_rows:
-                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows, config.get_timezone())}
+                        active_id = resume.get("working_task")
+                        label = f"Task #{active_id}" if active_id and all(
+                            row["sender_type"] == "creator" for row in new_rows
+                        ) else ""
+                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(
+                            new_rows, config.get_timezone(), context_label=label,
+                        )}
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
@@ -1941,6 +2107,9 @@ def run_episode(
             follow_up = _follow_up_wake(c, being_id, ended, backoff_after=deferred if resume.get("letters_wait") else None)
             if resume.get("letters_wait"):  # they are tried again in ten minutes, as after a failure
                 next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds"))
+            next_wake = ScheduledEventManager(store).finish_wake(
+                being_id, next_wake, resume.get("scheduled_checks", {}), datetime.now(timezone.utc),
+            )
             # The media folder has the pictures of the letters. Every daily backup would hold another copy.
             for turn in messages:
                 turn.pop("images", None)

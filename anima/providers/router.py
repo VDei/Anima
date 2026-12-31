@@ -15,6 +15,7 @@ from typing import Any
 
 from ..config import PROVIDER_PRESETS, Config
 from ..tools.web import redact_all_secrets
+from . import opencode_go
 from .anthropic import complete_anthropic
 from .base import ProviderError, Reply, parse_model_spec
 from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
@@ -363,6 +364,15 @@ class ModelRouter:
         known = {**PROVIDER_PRESETS, **self.config.providers}
         if provider not in known:
             return f"There is no provider '{provider}'. Known are {', '.join(known)}."
+        if provider == "opencode_go":
+            if why := opencode_go.configuration_problem(settings, model, api_key, key_too=key_too):
+                return why
+            if api_key and not key_too:  # explicit selection, before replacing the resident's model
+                try:
+                    opencode_go.require_model(spec, [], 6.0)
+                except ProviderError as exc:
+                    return str(exc)
+            return ""
         # A name alone is looked for on Unsloth Studio. That is right for qwen3-30b, but after `/model claude` nobody would ever answer. Full names have a number.
         if provider == "unsloth" and ":" not in model_spec and model.lower() != "auto" and (" " in model or not re.search(r"\d", model) or re.match(r"(?i)(?:claude|sonnet|opus|haiku|gemini|chatgpt|gpt|o)-?\d", model)):
             return (f"'{model}' is not the full name of a model. Write provider:model, for example anthropic:claude-opus-5-6, or unsloth:{model} if you mean that. "
@@ -467,6 +477,10 @@ class ModelRouter:
         spec = parse_model_spec(model_spec)
         settings, api_key = self._snapshot(spec.provider)
         kind = str(settings.get("kind") or "openai")
+        go = spec.provider == "opencode_go"
+        if go:
+            if problem := opencode_go.configuration_problem(settings, spec.model, api_key, key_too=True):
+                raise ProviderError(problem, unreachable=True)
         base_url = self._resolve_base_url(spec.provider, settings, api_key)
         self._check_snapshot(spec.provider, settings, api_key)
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
@@ -492,9 +506,18 @@ class ModelRouter:
 
         last_err: ProviderError | None = None
         for attempt in range(retries + 1):
+            route, temp, extra = kind, temperature, settings.get("extra_body")
+            if go:
+                model = opencode_go.require_model(spec, messages, timeout)
+                route = model["recommended_api"]
+                base_url = opencode_go.API_BASES[route]
+                if route in ("messages", "generate-content"):
+                    base_url = base_url.rsplit("/", 1)[0]  # these adapters append the API version
+                temp = temperature if model["temperature_supported"] else None
+                extra = None  # arbitrary overrides must never substitute an unchecked model
             self._check_snapshot(spec.provider, settings, api_key)
             try:
-                if kind == "chatgpt":
+                if route == "chatgpt":
                     return complete_chatgpt(
                         self.chatgpt,
                         model=model_id,
@@ -504,7 +527,7 @@ class ModelRouter:
                         reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
-                if kind == "openai" and needs_responses(base_url, model_id):
+                if (go and route == "responses") or (route == "openai" and needs_responses(base_url, model_id)):
                     return complete_chatgpt(
                         ApiKey(base_url, api_key),
                         model=model_id,
@@ -514,9 +537,9 @@ class ModelRouter:
                         max_tokens=tokens,
                         reasoning_effort=spec.effort,
                         timeout=timeout,
-                        extra_body=settings.get("extra_body"),
+                        extra_body=extra,
                     )
-                if kind == "ollama":
+                if route == "ollama":
                     return complete_ollama(
                         base_url=base_url,
                         model=model_id,
@@ -530,7 +553,7 @@ class ModelRouter:
                         timeout=timeout,
                         may_cut=may_cut,
                     )
-                if kind == "anthropic":
+                if route == "anthropic" or (go and route == "messages"):
                     return complete_anthropic(
                         base_url=base_url,
                         model=model_id,
@@ -539,11 +562,12 @@ class ModelRouter:
                         tools=tool_list,
                         api_key=api_key,
                         max_tokens=tokens,
-                        temperature=temperature,
+                        temperature=temp,
+                        catalog_effort=go,
                         reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
-                if kind == "gemini":
+                if route == "gemini" or (go and route == "generate-content"):
                     return complete_gemini(
                         base_url=base_url,
                         model=model_id,
@@ -552,8 +576,9 @@ class ModelRouter:
                         tools=tool_list,
                         api_key=api_key,
                         max_tokens=tokens,
-                        temperature=temperature,
+                        temperature=temp,
                         reasoning_effort=spec.effort,
+                        catalog_effort=go,
                         timeout=timeout,
                     )
                 return complete_openai_compat(
@@ -564,15 +589,18 @@ class ModelRouter:
                     tools=tool_list,
                     api_key=api_key,
                     max_tokens=tokens,
-                    temperature=temperature,
+                    temperature=temp,
                     reasoning_effort=spec.effort,
                     timeout=timeout,
                     local=bool(settings.get("local")),
-                    extra_body=settings.get("extra_body"),
+                    extra_body=extra,
+                    reasoning_field=(model["reasoning_field"] if go else "") or "reasoning_content",
                 )
             except ProviderError as exc:
-                last_err = exc
+                last_err = opencode_go.RequestError(exc) if go else exc
                 if not exc.retryable or attempt >= retries or exc.status == 408:  # the same request would take as long again, and is paid for again
+                    if go:
+                        break  # raise outside the handler so the original body is absent even from __context__
                     raise
                 time.sleep(min(2.0 * (attempt + 1), 6.0))
         assert last_err is not None
@@ -684,6 +712,17 @@ class ModelRouter:
                 "examples": ["openrouter:anthropic/claude-sonnet-4.5", "openrouter:qwen/qwen3-32b"],
             },
         ]
+        if self.config.get_api_key("opencode_go"):
+            try:
+                catalog = opencode_go.fetch_catalog()
+                models = [m for m in catalog["models"] if m["compat"] == "compatible"]
+                status = catalog["status"]
+            except ProviderError:
+                status, models = "unavailable", []
+            cloud_presets.append({
+                "provider": "opencode_go", "configured": True, "status": status,
+                "examples": [m["spec"] for m in models], "models": models,
+            })
         return {
             "default_model": self.config.default_model,
             "local": local_models,

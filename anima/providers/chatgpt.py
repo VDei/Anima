@@ -1222,6 +1222,71 @@ def _get_resp_socket(resp: Any) -> Any:
     return None
 
 
+_SSE_DELTAS = {
+    "response.output_text.delta": "text",
+    "response.reasoning_text.delta": "reasoning",
+    "response.reasoning_summary_text.delta": "reasoning",
+    "response.refusal.delta": "refusal",
+    "response.function_call_arguments.delta": "arguments",
+}
+_SSE_EVENTS = frozenset(_SSE_DELTAS) | {
+    "response.created", "response.in_progress", "response.output_item.added", "response.output_item.done",
+    "response.completed", "response.incomplete", "response.failed", "error",
+}
+
+
+class SSETelemetry:
+    """Content-free SSE stream telemetry (counts, char totals, hash-only repetition stats).
+
+    Never stores or logs prompt text, reasoning text, or model output content.
+    """
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.event_counts: dict[str, int] = {}
+        self.delta_chars: dict[str, int] = {}
+        self._seen_hashes: set[bytes] = set()
+        self.unique_deltas = 0
+        self.repeat_deltas = 0
+        self._last_hash: bytes | None = None
+        self._consec_repeat = 0
+        self.max_consec_repeat = 0
+
+    def record_event(self, event_name: str) -> None:
+        self.frames += 1
+        # Both event names and payloads originate outside this process.
+        key = event_name if event_name in _SSE_EVENTS else "other"
+        self.event_counts[key] = self.event_counts.get(key, 0) + 1
+
+    def record_delta(self, kind: str, value: str) -> None:
+        text = str(value or "")
+        k = kind if kind in _SSE_DELTAS.values() else "other"
+        self.delta_chars[k] = self.delta_chars.get(k, 0) + len(text)
+        digest = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=8).digest()
+        if digest == self._last_hash:
+            self._consec_repeat += 1
+        else:
+            self._last_hash = digest
+            self._consec_repeat = 1
+        if self._consec_repeat > self.max_consec_repeat:
+            self.max_consec_repeat = self._consec_repeat
+        if digest in self._seen_hashes:
+            self.repeat_deltas += 1
+        else:
+            self.unique_deltas += 1
+            self._seen_hashes.add(digest)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "frames": self.frames,
+            "event_counts": dict(self.event_counts),
+            "delta_chars": dict(self.delta_chars),
+            "unique_deltas": self.unique_deltas,
+            "repeat_deltas": self.repeat_deltas,
+            "max_consec_repeat": self.max_consec_repeat,
+        }
+
+
 def _read_sse_response(
     resp: Any,
     *,
@@ -1234,6 +1299,7 @@ def _read_sse_response(
     now_mono = clock or time.monotonic
     started_mono = now_mono()
     last_progress_mono = started_mono
+    telemetry = SSETelemetry() if log.isEnabledFor(logging.DEBUG) else None
     bytes_read = 0
     completed: dict[str, Any] | None = None
     incomplete_reason = ""
@@ -1401,6 +1467,10 @@ def _read_sse_response(
         if not isinstance(evt, dict):
             return False
         etype = str(evt.get("type") or ev)
+        if telemetry is not None:
+            telemetry.record_event(etype)
+            if etype in _SSE_DELTAS and isinstance(evt.get("delta"), str):
+                telemetry.record_delta(_SSE_DELTAS[etype], evt["delta"])
         if etype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
             delta_text.append(evt["delta"])
             if evt["delta"]:
@@ -1572,6 +1642,8 @@ def _read_sse_response(
                     close_fn()
                 except Exception:
                     pass
+        if telemetry is not None:
+            log.debug("Responses SSE counters %s", telemetry.snapshot())
 
     # Never return a successful reply if the watchdog fired or the absolute wall-clock deadline expired.
     _check_watchdog_abort()

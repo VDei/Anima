@@ -8,6 +8,7 @@ keeps working, the log says once what is wrong, and so does `anima doctor --live
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
@@ -21,15 +22,25 @@ from ..store import Store, utc_now
 log = logging.getLogger("anima.embeddings")
 
 
+def _cosine_with_norm(a: list[float], norm_a: float, b: list[float]) -> float:
+    """Fast cosine similarity when caller precomputes the query vector L2 norm."""
+    if not a or not b or norm_a == 0.0 or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    nb_sq = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        nb_sq += y * y
+    if nb_sq == 0.0:
+        return 0.0
+    return dot / (norm_a * math.sqrt(nb_sq))
+
+
 def dense_cosine(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return dot / (na * nb)
+    return _cosine_with_norm(a, na, b)
 
 
 def _signs(vector: list[float]) -> bytes:
@@ -77,6 +88,8 @@ class EmbeddingClient:
 
     def _ask(self, spec_str: str, cleaned: str) -> list[float] | None:
         spec = parse_model_spec(spec_str)
+        if spec.provider == "opencode_go":
+            raise ValueError("The OpenCode Go connection is for chat models only.")
         settings = self.config.provider_settings(spec.provider)
         kind = str(settings.get("kind") or "openai")
         base_url = str(settings.get("base_url") or "").rstrip("/")
@@ -139,15 +152,33 @@ class EmbeddingClient:
             )
         return True
 
+    def iter_signs_paginated(self, being_id: str, *, page_size: int = 500):
+        """Yield `(memory_id, signs_bytes)` rows in bounded pages ordered by `memory_id`."""
+        size = max(50, min(5000, int(page_size)))
+        last_id = 0
+        while True:
+            rows = self.store.query(
+                "SELECT s.memory_id, s.signs FROM memory_signs s JOIN memories m ON m.id = s.memory_id "
+                "WHERE s.model = ? AND m.being_id = ? AND m.archived = 0 AND s.memory_id > ? "
+                "ORDER BY s.memory_id ASC LIMIT ?",
+                (self.model_spec, being_id, last_id, size),
+            )
+            if not rows:
+                break
+            for row in rows:
+                yield int(row["memory_id"]), row["signs"]
+            last_id = int(rows[-1]["memory_id"])
+            if len(rows) < size:
+                break
+
     def nearest(self, being_id: str, vector: list[float], limit: int = 100) -> list[int]:
-        """The memories that are probably closest in meaning. To compare thousands of vectors in full would take seconds."""
+        """The memories that are probably closest in meaning. Uses bounded paging and deterministic tie-breaks."""
         asked = int.from_bytes(_signs(vector), "big")
-        rows = self.store.query(
-            "SELECT s.memory_id, s.signs FROM memory_signs s JOIN memories m ON m.id = s.memory_id "
-            "WHERE s.model = ? AND m.being_id = ? AND m.archived = 0", (self.model_spec, being_id),
+        scored = (
+            ((asked ^ int.from_bytes(signs, "big")).bit_count(), mid)
+            for mid, signs in self.iter_signs_paginated(being_id)
         )
-        rows.sort(key=lambda row: (asked ^ int.from_bytes(row["signs"], "big")).bit_count())
-        return [row["memory_id"] for row in rows[:limit]]
+        return [mid for _, mid in heapq.nsmallest(limit, scored)]
 
     def load_vectors(self, memory_ids: list[int]) -> dict[int, list[float]]:
         if not self.enabled or not memory_ids:

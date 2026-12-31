@@ -222,6 +222,7 @@
       tg_refused: "⚠ Telegram hands out no messages to this bot. If it says 401 or 404, the token is wrong",
       tg_stranger: "⚠ The bot gets messages from another chat than the one above: {id}. If you see your name there, enter the number before it here.",
       save: "Save Changes",
+      status_event_waiting: "waiting for event",
       status_sleeping: "sleeping",
       status_awake: "awake",
       status_dreaming: "dreaming",
@@ -313,6 +314,11 @@
       act_habits: "Creator Rhythm & Habits",
       act_none: "Nothing here yet.",
       proactive_heading: "Sovereign Life Partner",
+      opencode_go_key: "OpenCode Go API key",
+      task_routing: "Track tasks from direct messages",
+      task_routing_desc: "Recognise requests, follow-ups and standing instructions. An explicit command such as “cancel job 12” stops that job.",
+      dream_hygiene: "Review ongoing projects during dreams",
+      dream_hygiene_desc: "Space out automatic dreams, track projects and link corrected memories.",
       enable_life_partner: "Proactive Personal Life Partner mode",
       enable_life_partner_desc: "Automatic briefings, check-ins and habit profile. Tools, monitors, background tasks and mail alerts do not depend on it",
       enable_briefing: "Daily Morning Briefing",
@@ -608,6 +614,7 @@
       tg_refused: "⚠ Telegram не віддає повідомлень цьому ботові. Якщо тут 401 або 404, токен неправильний",
       tg_stranger: "⚠ Ботові пишуть з іншого чату, ніж указано вище: {id}. Якщо бачиш там своє ім'я, введи сюди номер перед ним.",
       save: "Зберегти зміни",
+      status_event_waiting: "очікує на подію",
       status_sleeping: "спить",
       status_awake: "не спить",
       status_dreaming: "снить",
@@ -699,6 +706,11 @@
       act_habits: "Ритм і звички творця",
       act_none: "Поки що порожньо.",
       proactive_heading: "Суверенний особистий партнер",
+      opencode_go_key: "API-ключ OpenCode Go",
+      task_routing: "Відстежувати завдання з прямих повідомлень",
+      task_routing_desc: "Розпізнавати прохання, уточнення й постійні вказівки. Явна команда «скасуй запуск 12» зупинить цей запуск.",
+      dream_hygiene: "Переглядати поточні проєкти під час снів",
+      dream_hygiene_desc: "Робити паузи між автоматичними снами, відстежувати проєкти й пов’язувати уточнені спогади.",
       enable_life_partner: "Режим проактивного особистого партнера",
       enable_life_partner_desc: "Автоматичні брифінги, check-in і профіль звичок. Інструменти, монітори, фонові задачі й поштові сповіщення від нього не залежать",
       enable_briefing: "Щоденний ранковий брифінг",
@@ -1187,7 +1199,7 @@
     const list = $("beings-list");
     list.replaceChildren();
     for (const b of (homeState?.beings || [])) {
-      const st = b.status || "sleeping";
+      const st = b.display_status || b.status || "sleeping";
       const initial = initialOf(b.name);
       const item = el(
         "li",
@@ -1342,7 +1354,7 @@
     if (!b) return;
     const name = b.name || activeBeingId || "Anima";
     const kind = b.kind === "primary" ? "primary · " : "";  // of the others it is only what somebody has wished for, see Mind & Self
-    const status = b.status || "sleeping";
+    const status = b.display_status || b.status || "sleeping";
     const statusLabel = t("status_" + status) || status;
     $("being-name").textContent = name;
     if ($("being-avatar")) $("being-avatar").textContent = initialOf(name);
@@ -2656,6 +2668,37 @@
 
     cloudBox.replaceChildren();
     for (const c of (catalog.cloud || [])) {
+      if (c.provider === "opencode_go") {
+        if (!c.models?.length) {
+          cloudBox.append(el("p", { class: "muted", text: c.status === "unavailable"
+            ? tr("OpenCode Go catalog unavailable. Try Refresh.", "Каталог OpenCode Go недоступний. Спробуйте оновити.")
+            : tr("No compatible OpenCode Go models.", "Немає сумісних моделей OpenCode Go.") }));
+        }
+        for (const m of c.models || []) {
+          const meta = ["OpenCode Go", m.context_length ? m.context_length.toLocaleString() + " ctx" : "",
+            m.supports_images ? tr("Images", "Зображення") : ""].filter(Boolean).join(" · ");
+          const specs = Object.values(m.specs);
+          const spec = specs.includes(current) ? current : m.spec;
+          const card = el("button", { type: "button", class: "model-card" + (spec === current ? " selected" : ""),
+            "data-spec": spec, onclick: () => applyModel(card.dataset.spec) },
+            el("span", { class: "model-card-title", text: m.name }),
+            el("span", { class: "model-card-meta", text: meta }));
+          if (!specs.length) {
+            cloudBox.append(card);
+            continue;
+          }
+          const select = el("select", { "aria-label": m.name + " · " + tr("Reasoning effort", "Рівень міркування") },
+            el("option", { value: m.spec, text: tr("Default effort", "Типовий рівень") }),
+            ...Object.entries(m.specs).map(([effort, value]) => el("option", { value, text: effort })));
+          select.value = spec;
+          select.addEventListener("change", () => {
+            card.dataset.spec = select.value;
+            card.classList.toggle("selected", select.value === currentRoleModel());
+          });
+          cloudBox.append(el("div", { class: "model-variant" }, card, select));
+        }
+        continue;
+      }
       const [ready, missing] = c.provider === "chatgpt" ? ["chatgpt_connected", "chatgpt_needed"] : ["key_set", "key_needed"];
       for (const spec of c.examples) {
         cloudBox.appendChild(
@@ -2883,6 +2926,7 @@
         { id: "chatgpt", name: "ChatGPT", sub: tr("Sign in with a subscription", "Вхід за підпискою"), noKey: true, aliases: "openai codex чатгпт" },
         { id: "openai", name: "OpenAI", sub: "GPT · " + api, url: "https://platform.openai.com/api-keys" },
         { id: "openrouter", name: "OpenRouter", sub: "DeepSeek · " + api, url: "https://openrouter.ai/settings/keys" },
+        { id: "opencode_go", name: "OpenCode Go", sub: tr("Subscription", "Підписка") + " · " + api, url: "https://opencode.ai/console" },
       ]],
       [tr("Search & tools", "Пошук та інструменти"), [
         { id: "github", name: "GitHub", sub: token, secret: "set-github-token", url: "https://github.com/settings/tokens" },
@@ -3559,6 +3603,9 @@
         id === "github" ? tr("Create a token", "Створити токен") : tr("Get an API key", "Отримати API-ключ")));
       if (id === "telegram") box.append(formField("set-tg-chat"), borrow($("tg-state")));
       if (id === "github") box.append(note(t("github_hint")));
+      if (id === "opencode_go") box.append(note(tr(
+        "Save your Go key, then open Models. Choose a reasoning level and click the model. Models that train on your input are excluded.",
+        "Збережіть ключ Go й відкрийте «Моделі». Виберіть рівень міркування й натисніть модель. Моделі, що навчаються на ваших даних, виключено.")));
       if (id === "federation") box.append(action(t("snav_federation"), () => setSettingsSection("federation")));
     }
     if (secretId(service)) credentialActions(box, service);
@@ -3841,6 +3888,8 @@
     $("set-tg-chat").value = hs.telegram_chat_id || "";
     $("tg-state").textContent = hs.telegram_problem ? `${t("tg_refused")}: ${hs.telegram_problem}` : hs.telegram_stranger ? t("tg_stranger").replaceAll("{id}", hs.telegram_stranger)
       : hs.telegram_chat_id ? "" : t("tg_first");
+    if ($("set-task_routing")) $("set-task_routing").checked = Boolean(hs.task_routing_enabled);
+    if ($("set-dream_hygiene")) $("set-dream_hygiene").checked = Boolean(hs.dream_hygiene_enabled);
     if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
     if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
     if ($("set-briefing-time")) $("set-briefing-time").value = hs.morning_briefing_time || "08:30";
@@ -4170,6 +4219,7 @@
       } else {
         drafts.delete(recipient);
       }
+      if (res.task_receipt?.ack) showToast(res.task_receipt.ack);
       if (res.paused) showToast(t("home_paused"));
       if (res.duplicate) showToast(t("letter_known"));
       if (res.reply) {
@@ -4372,7 +4422,7 @@
   function readSettingsForm() {
     const apiKeys = {};
     for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"],
-      ["key-openai", "openai"], ["key-openrouter", "openrouter"]]) {
+      ["key-openai", "openai"], ["key-openrouter", "openrouter"], ["key-opencode_go", "opencode_go"]]) {
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
@@ -4405,6 +4455,8 @@
     if (tgToken) payload.telegram_bot_token = tgToken;
     payload.telegram_chat_id = $("set-tg-chat").value.trim();
 
+    if ($("set-task_routing")) payload.task_routing_enabled = $("set-task_routing").checked;
+    if ($("set-dream_hygiene")) payload.dream_hygiene_enabled = $("set-dream_hygiene").checked;
     if ($("set-life-partner")) payload.life_partner_mode = $("set-life-partner").checked;
     if ($("set-briefing-enabled")) payload.morning_briefing_enabled = $("set-briefing-enabled").checked;
     if ($("set-briefing-time") && $("set-briefing-time").value.trim()) payload.morning_briefing_time = $("set-briefing-time").value.trim();
