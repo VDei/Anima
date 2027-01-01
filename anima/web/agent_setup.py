@@ -64,6 +64,7 @@ class Job:
     action: str
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     result: str = ""
+    expected: str | None = None
     prompt: dict = field(default_factory=dict)
     code: str = ""
     cancelled: bool = False
@@ -175,7 +176,7 @@ def _check_native(job: Job, program: str, folder: Path, env: dict) -> str:
         return "host"
     if name == "agy":
         _, help_text = _run(job, [program, "--help"], folder, env, 12)
-        if "Available subcommands:" in help_text and not re.search(r"(?m)^\s+login\s+", help_text):
+        if profiles.interactive_only(help_text):
             return "manual"
     code, _ = _run(job, [program, *profiles.NATIVE[name][1]], folder, env, 20)
     return "verified" if code == 0 else "signed_out" if code == 1 else "unavailable"
@@ -215,10 +216,7 @@ class AgentSetup:
     def _publish(self, job: Job, info: dict) -> None:
         with self.lock:
             job.guard()
-            try:
-                profiles.publish(self.world.store, self.home, job.name, info)
-            except profiles.ActiveTask:
-                raise SetupError("active_task") from None
+            profiles.publish(self.world.store, self.home, job.name, info, expected=job.expected)
             job.result = "verified" if "profile" in info else info["mode"]
 
     def _operate(self, job: Job, data: dict) -> str:
@@ -227,6 +225,9 @@ class AgentSetup:
         if action in ("install", "repair"):
             _install(job, folder, self.world.store)
             return "installed"
+        if action == "cleanup":
+            profiles.cleanup(self.world.store, self.home, name)
+            return "cleaned"
         if action in ("disconnect", "host"):
             self._publish(job, {"mode": "off" if action == "disconnect" else "host"})
             return job.result
@@ -298,6 +299,10 @@ class AgentSetup:
             result = str(exc)
         except profiles.ActiveTask:
             result = "active_task"
+        except profiles.AccountChanged:
+            result = "changed"
+        except profiles.CleanupPending:
+            result = "cleanup_pending"
         except credentials.StorageError:
             result = "vault"
         except Exception:
@@ -315,10 +320,15 @@ class AgentSetup:
             job = self.jobs.get(name)
             if self.closed:
                 raise SetupError("expired")
-            if action in ("install", "repair", "login", "check", "disconnect", "host"):
+            if action in ("install", "repair", "login", "check", "disconnect", "host", "cleanup"):
                 if job and not job.result:
                     raise SetupError("busy")
                 job = Job(name, action)
+                if action in ("login", "disconnect", "host"):
+                    try:
+                        job.expected = profiles.revision(profiles.account(self.home, name))
+                    except (ValueError, TypeError, OSError):
+                        raise SetupError("vault") from None
                 self.jobs[name] = job
                 job.thread = threading.Thread(target=self._worker, args=(job, data), name=f"agent-setup-{name}", daemon=True)
                 job.thread.start()

@@ -100,7 +100,7 @@ _LIMIT_RE = re.compile(r"(?i)\b(?:usage|rate|session|weekly|request|token)[ _-]?
 _SIGN_IN_RE = re.compile(r"(?i)not (?:logged|signed) in|please (?:run )?.{0,20}(?:log ?in|sign ?in)|\b401\b|unauthori[sz]ed|invalid (?:api key|authentication)|no auth|authentication (?:failed|required|error)")
 
 
-def why_not(config: Any, name: str) -> str:
+def why_not(config: Any, name: str, *, running: bool = False) -> str:
     """Why this CLI may not be used, or nothing."""
     agent = AGENTS.get(name)
     if agent is None:
@@ -114,7 +114,8 @@ def why_not(config: Any, name: str) -> str:
     if not agent.limited and name not in config.cli_agents_full_access:
         return f"{agent.title} has no mode that limits it to its folder, so your creator has to allow it with `anima cli-agents allow {name} --full-access`."
     try:
-        if agent_profiles.account(config.home, name)["mode"] == "off":
+        info = agent_profiles.account(config.home, name)
+        if info["mode"] == "off" or (not running and agent_profiles.signed_out(agent_profiles.root(config.home, name), info)):
             return f"Sign in to {agent.title} in Settings first."
     except (OSError, ValueError, TypeError):
         return "Check this agent's account in Settings."
@@ -519,7 +520,7 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
                 config.refresh()
                 if not store.query_one("SELECT 1 FROM background_tasks WHERE id=? AND status='running'", (task_id,)):
                     ended = "cancelled", "It was stopped."
-                elif why_not(config, name):
+                elif why_not(config, name, running=True):
                     ended = "cancelled", f"Your creator has switched off {agent.title}."
     gone = _end_all(job["mark"], cli)  # also what a finished CLI has left in the background
     for reader in readers:

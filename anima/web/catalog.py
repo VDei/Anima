@@ -310,8 +310,8 @@ class Catalog:
                 self.world.mcp._note(server, tools, "")
                 installed.append({"id": server["id"], "service": service, "count": len(tools)})
                 total += len(tools)
-        return {"id": installed[0]["id"], "ids": [row["id"] for row in installed],
-                "installed": installed, "failed": [], "count": total, **self.overview()}
+            return {"id": installed[0]["id"], "ids": [row["id"] for row in installed],
+                    "installed": installed, "failed": [], "count": total, **self.overview()}
 
     def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *,
                   hints: dict | None = None, batch: list[tuple[str, dict]] | None = None) -> dict:
@@ -448,6 +448,10 @@ class Catalog:
                 failed: list[str] = []
                 saw_probe_error = False
                 for svc_id, spec in batch:
+                    with self.lock:
+                        self._expire()
+                        if ticket not in self.pending:
+                            raise CatalogError("expired")
                     try:
                         tools = self.probe(spec, auth)
                     except CatalogError:

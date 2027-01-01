@@ -206,6 +206,18 @@ def _read_access(store: Store, srv: dict) -> tuple[dict, dict, dict]:
     return _unlock(owner, row["shared_grant"]), row, owner
 
 
+def _renew(access: dict) -> dict:
+    if not access.get("refresh"):
+        raise GrantError("Sign in again.")
+    try:
+        return exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code in (400, 401, 403):
+            raise GrantError("Sign in again.") from None
+        raise
+
+
 def _load(store: Store, srv: dict) -> dict:
     access, row, owner = _read_access(store, srv)
     if not access.get("expires") or access["expires"] > time.time() + 45:
@@ -214,14 +226,18 @@ def _load(store: Store, srv: dict) -> dict:
     with _refresh_lock(store, owner["id"]):
         access, row, owner = _read_access(store, srv)
         if access.get("expires") and access["expires"] <= time.time() + 45:
-            if not access.get("refresh"):
-                raise GrantError("Sign in again.")
             try:
-                access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
-            except urllib.error.HTTPError as error:
-                error.close()
-                if error.code in (400, 401, 403):
-                    raise GrantError("Sign in again.") from None
+                access = _renew(access)
+            except GrantError:
+                # A failed renewal affects every member. A service-specific 401 only affects that service.
+                if row["grant_owner"] is not None:
+                    with store.tx() as c:
+                        current = c.execute("SELECT 1 FROM mcp_access WHERE server_id=? AND grant_owner=? "
+                                            "AND revision=? AND generation=?", (srv["id"], owner["id"],
+                                            row["revision"], row["generation"])).fetchone()
+                        if current:
+                            c.execute("UPDATE mcp_access SET needs_login=1, revision=revision+1, "
+                                      "grant_owner=NULL, shared_grant=NULL WHERE grant_owner=?", (owner["id"],))
                 raise
             sealed = _seal(owner, access)
             with store.tx() as c:

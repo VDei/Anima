@@ -386,3 +386,93 @@ def test_cancelled_task_keeps_its_profile_until_settled(home, setup):
         c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{sid}",))
     assert perform(setup, "codex", "disconnect") == "off"
     assert not profile.exists()
+
+
+def test_rejected_profile_blocks_new_tasks_until_a_successful_check(home, setup, monkeypatch, tmp_path):
+    executable(tmp_path / "bin/qwen", 'print("ok")')
+    monkeypatch.setattr(agent_setup, "_check_key", lambda *_: "verified")
+    home.config.mutate(lambda c: setattr(c, "cli_agents", ["qwen"]))
+    assert perform(setup, "qwen", "login", provider="openai", key="sample-key", model="model") == "verified"
+
+    def rejected(*args):
+        raise urllib.error.HTTPError("https://example.invalid", 401, "rejected", {}, None)
+
+    monkeypatch.setattr(agent_setup, "_check_key", rejected)
+    assert perform(setup, "qwen", "check") == "rejected"
+    assert not home.cli_agents.start(being_id="primary", agent="qwen", goal="hello")["ok"]
+    assert not home.store.query("SELECT id FROM background_tasks WHERE mode='cli'")
+    with pytest.raises(ValueError, match="Sign in"):
+        profiles.managed_env(setup.home, "qwen")
+    monkeypatch.setattr(agent_setup, "_check_key", lambda *_: "verified")
+    assert perform(setup, "qwen", "check") == "verified"
+    task, _ = started(home, agent="qwen")
+    assert settled(home, task)["status"] == "done"
+
+
+def test_cleanup_after_disconnect_can_be_retried_after_restart(home, setup, monkeypatch):
+    folder = profiles.root(setup.home, "codex", create=True)
+    profile = folder / ("profile-" + "d" * 32)
+    profile.mkdir()
+    (profile / "session").touch()
+    profiles.publish(home.store, setup.home, "codex", {"mode": "native", "profile": profile.name})
+    with monkeypatch.context() as m:
+        def locked(*args, **kwargs):
+            raise PermissionError()
+        m.setattr(profiles.shutil, "rmtree", locked)
+        assert perform(setup, "codex", "disconnect") == "cleanup_pending"
+        assert profiles.describe(setup.home, "codex")["cleanup"]
+        assert profiles.account(setup.home, "codex")["mode"] == "off"
+    other = agent_setup.AgentSetup(home)
+    try:
+        assert perform(other, "codex", "cleanup") == "cleaned"
+        assert not profiles.describe(setup.home, "codex")["cleanup"] and not profile.exists()
+    finally:
+        other.close()
+
+
+def test_parallel_terminal_login_wins_over_slow_web_check(home, setup, monkeypatch, tmp_path):
+    executable(tmp_path / "bin/qwen", 'Path("session").touch()')
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    checking, resume = threading.Event(), threading.Event()
+
+    def verify(*args):
+        checking.set()
+        assert resume.wait(10)
+        return "verified"
+
+    monkeypatch.setattr(agent_setup, "_check_key", verify)
+    answer = setup.handle({"name": "qwen", "action": "login", "provider": "openai", "key": "sample-key", "model": "model"})
+    try:
+        assert checking.wait(5)
+        assert cli.main(["--home", str(setup.home), "cli-agents", "login", "qwen"]) == 0
+    finally:
+        resume.set()
+    assert poll(setup, "qwen", answer)["result"] == "changed"
+    info = profiles.account(setup.home, "qwen")
+    assert info["mode"] == "terminal"
+    assert (profiles.root(setup.home, "qwen") / info["profile"] / "session").exists()
+
+
+def test_terminal_checks_native_session_before_switch(home, setup, monkeypatch, tmp_path):
+    profile = profiles.root(setup.home, "claude", create=True) / ("profile-" + "e" * 32)
+    profile.mkdir()
+    profiles.publish(home.store, setup.home, "claude", {"mode": "native", "profile": profile.name})
+    executable(tmp_path / "bin/claude", 'sys.exit(1 if "status" in sys.argv else 0)')
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert cli.main(["--home", str(setup.home), "cli-agents", "login", "claude"]) == 1
+    assert profiles.account(setup.home, "claude")["profile"] == profile.name and profile.exists()
+
+
+def test_cancelled_reinstall_preserves_running_version(setup, tmp_path):
+    original = profiles.binary(profiles.root(setup.home, "codex", create=True) / "runtime", "codex")
+    executable(original, 'print("old")')
+    before = original.read_bytes()
+    executable(tmp_path / "bin/node", "")
+    started_path = tmp_path / "started"
+    executable(tmp_path / "bin/npm", f"Path({str(started_path)!r}).touch(); time.sleep(30)")
+    answer = setup.handle({"action": "repair", "name": "codex"})
+    until(started_path.exists)
+    setup.handle({"action": "cancel", "name": "codex", "ticket": answer["ticket"]})
+    assert poll(setup, "codex", answer)["result"] == "cancelled"
+    assert original.read_bytes() == before
+    assert not list(profiles.root(setup.home, "codex").glob(".install-*"))

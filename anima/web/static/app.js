@@ -3240,6 +3240,11 @@
         signed_out: tr("Sign in to continue.", "Увійди, щоб продовжити."),
         host: tr("Using the host account.", "Використовується профіль компʼютера."),
         off: tr("Disconnected from this home.", "Від’єднано від цього дому."),
+        cleanup_pending: tr("A previous profile remains on disk. Check permissions and retry removal.",
+          "Попередній профіль залишився на диску. Перевір права доступу й повтори видалення."),
+        cleaned: tr("Previous profile removed.", "Попередній профіль видалено."),
+        changed: tr("The account changed during sign-in. Kept the newer profile.",
+          "Під час входу обліковий запис змінився. Залишено новіший профіль."),
         active_task: tr("Wait for this agent to finish its task.", "Дочекайся, поки агент завершить завдання."),
         busy: tr("Setup is in progress. Try again shortly.", "Налаштування триває. Спробуй ще раз за мить."),
         expired: tr("This sign-in expired. Start again.", "Час входу сплив. Почни ще раз."),
@@ -3345,6 +3350,8 @@
         setup.append(note(agent.mode === "error" ? message("vault") : tr("This platform is unsupported.", "Ця платформа не підтримується.")));
         return;
       }
+      if (agent.cleanup) setup.append(note(message("cleanup_pending")),
+        action(tr("Retry removal", "Повторити видалення"), () => request("cleanup")));
       const managed = ["native", "key", "terminal"].includes(agent.mode);
       const disconnect = action(tr("Disconnect", "Від’єднати"), () => {
         if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");

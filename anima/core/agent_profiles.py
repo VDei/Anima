@@ -88,15 +88,29 @@ def account(home: Path, name: str, *, unlock: bool = False) -> dict:
     return info
 
 
+def signed_out(folder: Path, info: dict) -> bool:
+    if info["mode"] == "off":
+        return True
+    if not info.get("profile"):
+        return False
+    profile = folder / info["profile"]
+    return profile.is_symlink() or not profile.is_dir() or (profile / ".signed-out").exists()
+
+
+def _retired(folder: Path, info: dict) -> list[str]:
+    return [entry for entry in info.get("retired", []) if isinstance(entry, str)
+            and re.fullmatch(r"profile-[0-9a-f]{32}", entry) and entry != info.get("profile")
+            and os.path.lexists(folder / entry)]
+
+
 def describe(home: Path, name: str) -> dict:
     try:
         info = account(home, name)
         folder = root(home, name)
         private = os.path.lexists(folder / "runtime")
-        profile = folder / info["profile"] if "profile" in info else None
-        signed_out = profile and (profile.is_symlink() or not profile.is_dir() or (profile / ".signed-out").exists())
         return {"installed": bool(program(home, name)), "private": private, "mode": info["mode"],
-                "checked": False if signed_out else None,
+                "checked": False if signed_out(folder, info) else None,
+                "cleanup": bool(_retired(folder, info)),
                 "package": PACKAGES[name], "provider": info.get("provider"), "model": info.get("model"),
                 "supported": os.name != "nt"}
     except (OSError, ValueError, TypeError):
@@ -143,7 +157,7 @@ def managed_env(home: Path, name: str) -> dict[str, str] | None:
     info = account(home, name, unlock=True)
     if info["mode"] == "host":
         return None
-    if info["mode"] == "off":
+    if signed_out(root(home, name), info):
         raise ValueError("Sign in to this agent in Settings first.")
     env = profile_env(name, root(home, name) / info["profile"])
     if info["mode"] == "key":
@@ -160,6 +174,14 @@ def managed_env(home: Path, name: str) -> dict[str, str] | None:
     return env
 
 
+class AccountChanged(Exception):
+    pass
+
+
+def revision(info: dict) -> str:
+    return info.get("revision") or info.get("profile") or info["mode"]
+
+
 class ActiveTask(Exception):
     pass
 
@@ -172,18 +194,44 @@ def require_idle(c: Any, name: str) -> None:
         raise ActiveTask()
 
 
-def publish(store: Any, home: Path, name: str, info: dict) -> None:
+class CleanupPending(Exception):
+    """The selected profile is committed. A previous profile still needs cleanup."""
+
+
+def cleanup(store: Any, home: Path, name: str) -> None:
+    folder = root(home, name)
+    with store.tx():
+        for retired in _retired(folder, account(home, name)):
+            path = folder / retired
+            try:
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(path)
+            except OSError:
+                raise CleanupPending() from None
+
+
+def publish(store: Any, home: Path, name: str, info: dict, *, expected: str | None = None) -> None:
     """Use the task admission lock so a running CLI never loses its profile."""
     folder = root(home, name, create=True)
     with store.tx() as c:
         require_idle(c, name)
         old = account(home, name)
-        credentials.write_document(folder / ACCOUNT, info)
-    retired = old.get("profile")
-    if retired and retired != info.get("profile") and re.fullmatch(r"profile-[0-9a-f]{32}", retired):
-        path = folder / retired
-        if not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
+        if expected is not None and revision(old) != expected:
+            raise AccountChanged()
+        info = {**info, "revision": uuid.uuid4().hex}
+        retired = _retired(folder, old)
+        if old.get("profile") and old["profile"] != info.get("profile"):
+            retired.append(old["profile"])
+        # Commit the cleanup list with the account switch so a retry survives a restart.
+        credentials.write_document(folder / ACCOUNT, {**info, "retired": retired} if retired else info)
+    if retired:
+        cleanup(store, home, name)
+
+
+def interactive_only(help_text: str) -> bool:
+    return "Available subcommands:" in help_text and not re.search(r"(?m)^\s+login\s+", help_text)
 
 
 def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) -> int:
@@ -191,30 +239,49 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
     from ..store import Store
 
     check_home()
+    expected = revision(account(config.home, name))
     exe = program(config.home, name)
     if not exe:
         raise SystemExit("Install this CLI in Settings first.")
     folder = root(config.home, name, create=True) / ("profile-" + uuid.uuid4().hex)
     folder.mkdir(mode=0o700)
     try:
-        args = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"],
-                "agy": [], "opencode": ["auth", "login"], "qwen": []}[name]
+        env = profile_env(name, folder)
+        native = NATIVE.get(name)
+        if name == "agy":
+            help_text = subprocess.run([exe, "--help"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12, umask=0o077).stdout
+            if interactive_only(help_text.decode(errors="replace")):
+                native = None
+        args = native[0] if native else ("auth", "login") if name == "opencode" else ()
         if not args:
             print("Complete the sign-in in the CLI, then exit it. In Qwen Code use /auth.")
-        if subprocess.run([exe, *args], cwd=folder, env=profile_env(name, folder), umask=0o077).returncode:
+        if subprocess.run([exe, *args], cwd=folder, env=env, umask=0o077).returncode:
+            return 1
+        if native and subprocess.run([exe, *native[1]], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     timeout=20, umask=0o077).returncode:
+            print("Sign-in was not confirmed. Kept the previous profile.")
             return 1
         if input("Use this signed-in profile for this home? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
         check_home()  # The database may have changed during interactive sign-in.
         store = Store(config.db_path)
         try:
-            publish(store, config.home, name, {"mode": "terminal", "profile": folder.name})
+            publish(store, config.home, name, {"mode": "terminal", "profile": folder.name}, expected=expected)
+        except AccountChanged:
+            raise SystemExit("Another sign-in finished first. Kept the newer profile.") from None
         except ActiveTask:
             raise SystemExit("Wait for the current agent task to finish.") from None
+        except CleanupPending:
+            raise SystemExit("Profile saved. Retry removal of the previous profile in Settings.") from None
         finally:
             store.close()
         print("Profile saved. Delegation permissions are unchanged.")
         return 0
+    except subprocess.TimeoutExpired:
+        print("The CLI did not respond. Kept the previous profile.")
+        return 1
     finally:
         if account(config.home, name).get("profile") != folder.name:
             shutil.rmtree(folder, ignore_errors=True)
