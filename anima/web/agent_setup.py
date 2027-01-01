@@ -119,6 +119,7 @@ def _install(job: Job, root: Path, store: Any) -> None:
     stage = Path(tempfile.mkdtemp(prefix=".install-", dir=root))
     try:
         env = profiles.profile_env(name, stage)
+        env.update(profiles.setup_proxies())
         if name == "agy":
             if not shutil.which("bash") or not shutil.which("curl"):
                 raise SetupError("tools")
@@ -170,7 +171,7 @@ def _install(job: Job, root: Path, store: Any) -> None:
             shutil.rmtree(stage, ignore_errors=True)
 
 
-def _check_native(job: Job, program: str, folder: Path, env: dict) -> str:
+def _check_native(job: Job, program: str, folder: Path, env: dict, info: dict) -> str:
     name = job.name
     if name not in profiles.NATIVE:
         return "host"
@@ -178,8 +179,10 @@ def _check_native(job: Job, program: str, folder: Path, env: dict) -> str:
         _, help_text = _run(job, [program, "--help"], folder, env, 12)
         if profiles.interactive_only(help_text):
             return "manual"
-    code, _ = _run(job, [program, *profiles.NATIVE[name][1]], folder, env, 20)
-    return "verified" if code == 0 else "signed_out" if code == 1 else "unavailable"
+    args = profiles.cli_args(name, info, profiles.NATIVE[name][1])
+    code, output = _run(job, [program, *args], folder, env, 20)
+    profiles.check_storage(name, folder, info)
+    return profiles.native_status(name, code, output)
 
 
 def _verify_key(provider: str, key: str) -> None:
@@ -244,9 +247,9 @@ class AgentSetup:
                 return "manual"
             if not info.get("profile"):
                 self.world.config.refresh()
-                return _check_native(job, program, folder, profiles.host_env(self.world.config))
+                return _check_native(job, program, folder, profiles.host_env(self.world.config), info)
             cwd = folder / info["profile"]
-            env = profiles.profile_env(name, cwd)
+            env = profiles.session_env(name, cwd, info)
             if info["mode"] == "key":
                 try:
                     _verify_key(info["provider"], info["key"])
@@ -256,7 +259,7 @@ class AgentSetup:
                         raise
                     result = "rejected"
             else:
-                result = _check_native(job, program, cwd, env)
+                result = _check_native(job, program, cwd, env, info)
             job.guard()
             marker = cwd / ".signed-out"
             if result == "verified":
@@ -267,7 +270,7 @@ class AgentSetup:
         profile = folder / ("profile-" + uuid.uuid4().hex)
         profile.mkdir(mode=0o700)
         try:
-            info = {"profile": profile.name}
+            info = profiles.new_session(name, profile)
             if name in profiles.KEYS:
                 provider, key, model = (data.get(k) for k in ("provider", "key", "model"))
                 if not all(isinstance(v, str) for v in (provider, key, model)) or provider not in profiles.KEYS[name]:
@@ -277,14 +280,28 @@ class AgentSetup:
                 _verify_key(provider, key)
                 info.update(mode="key", provider=provider, key=key, model=model)
             else:
-                env = profiles.profile_env(name, profile)
-                if name == "agy" and _check_native(job, program, profile, env) == "manual":
-                    raise SetupError("manual")
-                code, _ = _run(job, [program, *profiles.NATIVE[name][0]], profile,
-                               {**env, "BROWSER": "false"}, 600, login=True)
-                job.prompt = {}
-                if code or _check_native(job, program, profile, env) != "verified":
-                    raise SetupError("signin_failed")
+                if profiles.shared_login(name):
+                    if data.get("confirm_mac_session") is not True:
+                        raise SetupError("mac_consent")
+                    with self.world.store.tx() as c:
+                        profiles.require_idle(c, name)
+                env = profiles.session_env(name, profile, info)
+                current = "signed_out"
+                if name == "agy":
+                    status = _check_native(job, program, profile, env, info)
+                    if status == "manual":
+                        raise SetupError("manual")
+                    if profiles.shared_login(name):
+                        if status == "unavailable":
+                            raise SetupError("mac_unavailable")
+                        current = status
+                if current != "verified":
+                    args = profiles.cli_args(name, info, profiles.NATIVE[name][0])
+                    code, _ = _run(job, [program, *args], profile, {**env, "BROWSER": "false"}, 600, login=True)
+                    job.prompt = {}
+                    profiles.check_storage(name, profile, info)
+                    if code or _check_native(job, program, profile, env, info) != "verified":
+                        raise SetupError("signin_failed")
                 info["mode"] = "native"
             self._publish(job, info)
             return job.result
@@ -303,6 +320,8 @@ class AgentSetup:
             result = "changed"
         except profiles.CleanupPending:
             result = "cleanup_pending"
+        except profiles.KeychainUnavailable:
+            result = "keychain"
         except credentials.StorageError:
             result = "vault"
         except Exception:

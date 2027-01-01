@@ -492,19 +492,30 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
     key_name = env.pop("ANIMA_AGENT_KEY_NAME", "")
     secret = env.get(key_name, "").encode() if key_name in agent_profiles.KEYS.get(name, {}).values() else b""
     model = env.pop("ANIMA_AGENT_MODEL", "")
-    if name == "agy" and env.get("HOME") and Path(env["HOME"]).parent == agent_profiles.root(config.home, name):
+    info = agent_profiles.account(config.home, name)
+    options = agent_profiles.cli_args(name, info, options)
+    if name == "agy" and info.get("profile"):
         # Some official builds have no server mode and reject --no-server.
-        help_text = subprocess.run([program, "--help"], cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL,
+        profile = agent_profiles.root(config.home, name) / info["profile"]
+        help_text = subprocess.run([program, "--help"], cwd=profile, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10).stdout
         if b"--sandbox" in help_text and b"--no-server" not in help_text:
             options = tuple(flag for flag in options if flag != "--no-server")
-    if name == "opencode" and model:
-        options = (*options[:-1], "--model", model, options[-1])
+    if name == "opencode":
+        # npm v1 runs locally by default and rejects v2's private-server flag.
+        # Do not retry a task to detect the version, or pass its key to the probe.
+        version = subprocess.run([program, "--version"], cwd=folder / "work", env=agent_profiles.clean_env(),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=10, umask=0o077)
+        if not version.returncode and re.fullmatch(rb"(?:opencode )?v?1\.\d+\.\d+", version.stdout.strip()):
+            options = tuple(flag for flag in options if flag != "--standalone")
+        if model:
+            options = (*options[:-1], "--model", model, options[-1])
     if name == "qwen" and secret:
         options = (*options, "--auth-type", "openai", "--model", env["OPENAI_MODEL"])
     with (folder / "goal.md").open("rb") if agent.stdin else open(os.devnull, "rb") as goal:
         cli = subprocess.Popen([program, *options], env=env, cwd=folder / "work", stdin=goal,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True, umask=0o077)
     readers = [_Kept(cli.stdout, folder / "answer.txt", MAX_ANSWER_BYTES, secret), _Kept(cli.stderr, folder / "log.txt", MAX_LOG_BYTES, secret)]
     for reader in readers:
         reader.start()

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,22 @@ NATIVE = {
     "agy": (("login", "--no-browser"), ("login", "--status")),
 }
 ACCOUNT = "agent-account.json"
+_MAC = sys.platform == "darwin"
+
+
+class KeychainUnavailable(ValueError):
+    """Keep the current account when macOS cannot provide the requested storage."""
+
+
+def shared_login(name: str) -> bool:
+    return _MAC and name == "agy"
+
+
+def new_session(name: str, folder: Path) -> dict:
+    info = {"profile": folder.name}
+    if _MAC and name in NATIVE:
+        info["mac_keychain"] = True
+    return info
 
 
 def root(home: Path, name: str, *, create: bool = False) -> Path:
@@ -71,6 +88,9 @@ def account(home: Path, name: str, *, unlock: bool = False) -> dict:
         raise ValueError("Invalid agent account")
     if info["mode"] in ("off", "host") and "profile" in info:
         raise ValueError("Unexpected profile")
+    if "mac_keychain" in info and (info["mac_keychain"] is not True or name not in NATIVE
+                                   or info["mode"] not in ("native", "terminal")):
+        raise ValueError("Invalid Keychain profile")
     if info["mode"] in ("native", "key", "terminal"):
         if not re.fullmatch(r"profile-[0-9a-f]{32}", str(info.get("profile"))):
             raise ValueError("Invalid profile")
@@ -109,12 +129,29 @@ def describe(home: Path, name: str) -> dict:
         folder = root(home, name)
         private = os.path.lexists(folder / "runtime")
         return {"installed": bool(program(home, name)), "private": private, "mode": info["mode"],
+                "shared_login": shared_login(name), "mac_keychain": bool(info.get("mac_keychain")),
                 "checked": False if signed_out(folder, info) else None,
                 "cleanup": bool(_retired(folder, info)),
                 "package": PACKAGES[name], "provider": info.get("provider"), "model": info.get("model"),
                 "supported": os.name != "nt"}
     except (OSError, ValueError, TypeError):
         return {"installed": False, "mode": "error", "supported": False}
+
+
+def setup_proxies() -> dict[str, str]:
+    env = {}
+    # Device login and status can need the same proxy as the installer. Only
+    # plain proxy origins are safe here, never userinfo, paths or query strings.
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        value = os.environ.get(key, "")
+        if re.fullmatch(r"https?://(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?/?", value):
+            env[key] = value
+    if env:
+        for key in ("NO_PROXY", "no_proxy"):
+            value = os.environ.get(key, "")
+            if re.fullmatch(r"[a-zA-Z0-9.,:*_ /\[\]-]+", value):
+                env[key] = value
+    return env
 
 
 def host_env(config: Any) -> dict[str, str]:
@@ -142,6 +179,8 @@ def profile_env(name: str, folder: Path) -> dict[str, str]:
            "XDG_CONFIG_HOME": str(folder / ".config"), "XDG_CACHE_HOME": str(folder / ".cache"),
            "XDG_STATE_HOME": str(folder / ".local/state")}
     if name == "claude":
+        if (folder / ".claude").is_symlink():
+            raise ValueError("Invalid Claude directory")
         env.update(CLAUDE_CONFIG_DIR=str(folder / ".claude"), DISABLE_AUTOUPDATER="1", DISABLE_UPDATES="1")
     if name == "codex":
         codex_home = folder / ".codex"
@@ -152,6 +191,61 @@ def profile_env(name: str, folder: Path) -> dict[str, str]:
     return env
 
 
+def _check_keychain(env: dict[str, str]) -> None:
+    # Query the default under the exact HOME used by the CLI. Never create,
+    # unlock, reset or change the search list of the user's keychains.
+    try:
+        probe = subprocess.run(["/usr/bin/security", "default-keychain"], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=5)
+        path = Path(os.fsdecode(probe.stdout).strip().strip('"'))
+        if not probe.returncode and path.is_absolute() and path.is_file():
+            return
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise KeychainUnavailable("Check the default macOS login keychain and try again.")
+
+
+def check_storage(name: str, folder: Path, info: dict) -> None:
+    # Some CLI versions silently switch to files when the keychain is locked.
+    fallback = {"claude": ".claude/.credentials.json", "codex": ".codex/auth.json"}.get(name)
+    if info.get("mac_keychain") and fallback and os.path.lexists(folder / fallback):
+        raise KeychainUnavailable("The CLI could not save its session in Keychain.")
+
+
+def session_env(name: str, folder: Path, info: dict) -> dict[str, str]:
+    """New Mac sessions opt in at login. Installers and old profiles keep their private HOME."""
+    env = profile_env(name, folder)
+    if info.get("mac_keychain"):
+        if not _MAC or name not in NATIVE or not os.path.isabs(os.environ.get("HOME", "")):
+            raise KeychainUnavailable("Reconnect this account on this computer.")
+        env["HOME"] = os.environ["HOME"]
+        env.update(setup_proxies())
+        check_storage(name, folder, info)
+        _check_keychain(env)
+    if name == "agy":
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
+def cli_args(name: str, info: dict, args: tuple[str, ...]) -> tuple[str, ...]:
+    # Explicit on exec as well: the restricted task ignores the user's config.toml.
+    if name == "codex" and info.get("mac_keychain"):
+        return ("-c", 'cli_auth_credentials_store="keyring"', *args)
+    return args
+
+
+def native_status(name: str, code: int, output: str) -> str:
+    if code == 0:
+        return "verified"
+    if code != 1:
+        return "unavailable"
+    # agy returns 1 for both a missing login and a failed online verification.
+    if name == "agy" and not re.search(r"(?i)\bnot (?:signed|logged) in\b", output):
+        return "unavailable"
+    return "signed_out"
+
+
 def managed_env(home: Path, name: str) -> dict[str, str] | None:
     """Resolve in the parent. Neither the keeper nor the CLI needs the vault key."""
     info = account(home, name, unlock=True)
@@ -159,7 +253,7 @@ def managed_env(home: Path, name: str) -> dict[str, str] | None:
         return None
     if signed_out(root(home, name), info):
         raise ValueError("Sign in to this agent in Settings first.")
-    env = profile_env(name, root(home, name) / info["profile"])
+    env = session_env(name, root(home, name) / info["profile"], info)
     if info["mode"] == "key":
         provider = info["provider"]
         var = KEYS[name][provider]
@@ -243,32 +337,51 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
     exe = program(config.home, name)
     if not exe:
         raise SystemExit("Install this CLI in Settings first.")
+    if shared_login(name):
+        print("Antigravity uses the Mac user's session. Signing in affects other apps and homes. "
+              "Disconnecting from Anima will not sign out the Mac.")
+        if input("Connect this Mac account? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
     folder = root(config.home, name, create=True) / ("profile-" + uuid.uuid4().hex)
     folder.mkdir(mode=0o700)
     try:
-        env = profile_env(name, folder)
+        info = new_session(name, folder)
+        env = session_env(name, folder, info)
         native = NATIVE.get(name)
         if name == "agy":
             help_text = subprocess.run([exe, "--help"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12, umask=0o077).stdout
             if interactive_only(help_text.decode(errors="replace")):
                 native = None
-        args = native[0] if native else ("auth", "login") if name == "opencode" else ()
-        if not args:
-            print("Complete the sign-in in the CLI, then exit it. In Qwen Code use /auth.")
-        if subprocess.run([exe, *args], cwd=folder, env=env, umask=0o077).returncode:
+
+        def status() -> str:
+            assert native
+            result = subprocess.run([exe, *cli_args(name, info, native[1])], cwd=folder, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=20, umask=0o077)
+            return native_status(name, result.returncode, result.stdout.decode(errors="replace"))
+
+        current = status() if native and shared_login(name) else "signed_out"
+        if current == "unavailable":
+            print("Could not verify the Mac session. Check connectivity and Keychain access.")
             return 1
-        if native and subprocess.run([exe, *native[1]], cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     timeout=20, umask=0o077).returncode:
-            print("Sign-in was not confirmed. Kept the previous profile.")
-            return 1
+        if current != "verified":
+            args = native[0] if native else ("auth", "login") if name == "opencode" else ()
+            if not args:
+                print("Complete the sign-in in the CLI, then exit it. In Qwen Code use /auth.")
+            if subprocess.run([exe, *cli_args(name, info, args)], cwd=folder, env=env, umask=0o077).returncode:
+                return 1
+            check_storage(name, folder, info)
+            if native and status() != "verified":
+                print("Sign-in was not confirmed. Kept the previous profile.")
+                return 1
+        check_storage(name, folder, info)
         if input("Use this signed-in profile for this home? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
         check_home()  # The database may have changed during interactive sign-in.
         store = Store(config.db_path)
         try:
-            publish(store, config.home, name, {"mode": "terminal", "profile": folder.name}, expected=expected)
+            publish(store, config.home, name, {"mode": "terminal", **info}, expected=expected)
         except AccountChanged:
             raise SystemExit("Another sign-in finished first. Kept the newer profile.") from None
         except ActiveTask:
@@ -279,6 +392,9 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
             store.close()
         print("Profile saved. Delegation permissions are unchanged.")
         return 0
+    except KeychainUnavailable as exc:
+        print(str(exc))
+        return 1
     except subprocess.TimeoutExpired:
         print("The CLI did not respond. Kept the previous profile.")
         return 1

@@ -23,6 +23,8 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX CLIs")
 
 @pytest.fixture
 def setup(home, monkeypatch, tmp_path):
+    # This fixture uses disposable HOME directories with no real system keychain.
+    monkeypatch.setattr(profiles, "_MAC", False)
     key = tmp_path / "key"
     key.write_bytes(Fernet.generate_key())
     key.chmod(0o600)
@@ -476,3 +478,172 @@ def test_cancelled_reinstall_preserves_running_version(setup, tmp_path):
     assert poll(setup, "codex", answer)["result"] == "cancelled"
     assert original.read_bytes() == before
     assert not list(profiles.root(setup.home, "codex").glob(".install-*"))
+
+
+@pytest.fixture
+def mac(setup, monkeypatch):
+    monkeypatch.setattr(profiles, "_MAC", True)
+    def probe(env):
+        assert env["HOME"] == os.environ["HOME"]
+        assert "ANIMA_SECRET_KEY_FILE" not in env and "OPENAI_API_KEY" not in env
+    monkeypatch.setattr(profiles, "_check_keychain", probe)
+    return setup
+
+
+@pytest.mark.parametrize("name", ["agy", "claude", "codex"])
+def test_mac_session_survives_login_check_and_keeper(mac, home, tmp_path, name):
+    executable(tmp_path / "bin" / name, f"""
+assert Path.home() == Path({os.environ['HOME']!r})
+assert 'ANIMA_SECRET_KEY_FILE' not in os.environ and 'OPENAI_API_KEY' not in os.environ
+profile = Path(os.environ["XDG_CONFIG_HOME"]).parent
+assert profile.name.startswith('profile-') and profile != Path.home()
+if {name!r} == "claude":
+    assert Path(os.environ["CLAUDE_CONFIG_DIR"]) == profile / ".claude"
+if {name!r} == "codex":
+    assert Path(os.environ["CODEX_HOME"]) == profile / ".codex"
+    assert sys.argv[1:3] == ["-c", 'cli_auth_credentials_store="keyring"']
+if "--help" in sys.argv:
+    print("Available subcommands:\\n  login  Sign in\\n  --sandbox")
+elif "--status" in sys.argv or "status" in sys.argv:
+    if not (profile / "session").exists():
+        print("Error: not signed in; run 'agy login' to sign in")
+        sys.exit(1)
+elif "login" in sys.argv:
+    (profile / "session").touch()
+else:
+    assert "--no-server" not in sys.argv and (profile / "session").is_file()
+    print("session ok")
+""")
+    assert perform(mac, name, "login", confirm_mac_session=True) == "verified"
+    assert perform(mac, name, "check") == "verified"
+    assert profiles.describe(mac.home, name)["mac_keychain"]
+    home.config.mutate(lambda c: setattr(c, "cli_agents", [name]))
+    task, folder = started(home, agent=name)
+    assert settled(home, task)["status"] == "done"
+    assert "session ok" in (folder / "answer.txt").read_text()
+    assert perform(mac, name, "disconnect") == "off"
+    assert not list(profiles.root(mac.home, name).glob("profile-*"))
+
+
+def test_mac_agy_reuses_session_only_after_confirmation(mac, tmp_path, monkeypatch):
+    called = tmp_path / "called"
+    executable(tmp_path / "bin/agy", f"""
+Path({str(called)!r}).touch()
+if "--help" not in sys.argv and "--status" not in sys.argv: sys.exit(2)
+""")
+    assert profiles.describe(mac.home, "agy")["shared_login"]
+    for value in (None, "true", 1, False):
+        assert perform(mac, "agy", "login", confirm_mac_session=value) == "mac_consent"
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    assert cli.main(["--home", str(mac.home), "cli-agents", "login", "agy"]) == 1
+    assert not called.exists()
+    assert perform(mac, "agy", "login", confirm_mac_session=True) == "verified"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert cli.main(["--home", str(mac.home), "cli-agents", "login", "agy"]) == 0
+    assert profiles.account(mac.home, "agy")["mac_keychain"]
+
+
+def test_mac_agy_unavailable_is_not_signed_out(mac, tmp_path):
+    attempted = tmp_path / "login"
+    executable(tmp_path / "bin/agy", f"""
+if "--status" in sys.argv:
+    if Path({str(tmp_path / 'offline')!r}).exists():
+        print("Error: could not verify saved credentials: network unavailable")
+        sys.exit(1)
+elif "--help" not in sys.argv:
+    Path({str(attempted)!r}).touch()
+""")
+    assert perform(mac, "agy", "login", confirm_mac_session=True) == "verified"
+    before = profiles.account(mac.home, "agy")
+    (tmp_path / "offline").touch()
+    assert perform(mac, "agy", "check") == "unavailable"
+    assert perform(mac, "agy", "login", confirm_mac_session=True) == "mac_unavailable"
+    assert profiles.account(mac.home, "agy") == before
+    assert profiles.managed_env(mac.home, "agy") and not attempted.exists()
+
+
+@pytest.mark.parametrize("name,filename", [("codex", ".codex/auth.json"), ("claude", ".claude/.credentials.json")])
+def test_mac_file_fallback_not_adopted(mac, tmp_path, name, filename):
+    executable(tmp_path / "bin" / name, f"""
+path = Path({filename!r})
+path.parent.mkdir(exist_ok=True)
+path.write_text("test-only")
+""")
+    assert perform(mac, name, "login") == "keychain"
+    assert profiles.account(mac.home, name) == {"mode": "host"}
+    assert not list(profiles.root(mac.home, name).glob("profile-*"))
+
+
+def test_mac_unavailable_keeps_legacy_session(mac, tmp_path, monkeypatch):
+    name = "claude"
+    folder = profiles.root(mac.home, name, create=True) / ("profile-" + "0" * 32)
+    folder.mkdir()
+    original = {"mode": "native", "profile": folder.name}
+    profiles.publish(mac.world.store, mac.home, name, original)
+    called = tmp_path / "called"
+    executable(tmp_path / "bin" / name, f'Path({str(called)!r}).touch()')
+    def blocked(env):
+        raise profiles.KeychainUnavailable("unavailable")
+    monkeypatch.setattr(profiles, "_check_keychain", blocked)
+    assert perform(mac, name, "login") == "keychain"
+    assert profiles.managed_env(mac.home, name)["HOME"] == str(folder)
+    assert not called.exists()
+
+
+@pytest.mark.parametrize("name", ["claude", "agy", "codex", "qwen", "opencode"])
+def test_install_environment_and_key_profiles_stay_private_on_mac(mac, tmp_path, name):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    assert profiles.profile_env(name, stage)["HOME"] == str(stage)
+    if name in profiles.KEYS:
+        assert profiles.session_env(name, stage, profiles.new_session(name, stage))["HOME"] == str(stage)
+        assert not profiles.describe(mac.home, name)["shared_login"]
+
+
+def test_agent_network_preserves_plain_proxy_but_no_credentials(monkeypatch, mac, tmp_path):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,::1")
+    monkeypatch.setenv("HTTP_PROXY", "http://example.test/secret")
+    monkeypatch.setenv("http_proxy", "http://name:secret@proxy.example:8080")
+    monkeypatch.setenv("https_proxy", "https://proxy.example?token=secret")
+    for env in (profiles.setup_proxies(), profiles.session_env("agy", tmp_path, profiles.new_session("agy", tmp_path))):
+        assert env["HTTPS_PROXY"] == "http://proxy.example:8080"
+        assert env["no_proxy"] == "localhost,127.0.0.1,::1"
+        assert not {"HTTP_PROXY", "http_proxy", "https_proxy"}.intersection(env)
+    assert "HTTPS_PROXY" not in profiles.host_env(mac.world.config)
+    assert "HTTPS_PROXY" not in profiles.clean_env()
+
+
+def test_no_default_keychain_never_attempts_login(setup, tmp_path, monkeypatch):
+    monkeypatch.setattr(profiles, "_MAC", True)
+    def missing(args, **kwargs):
+        assert args == ["/usr/bin/security", "default-keychain"]
+        assert kwargs["env"]["HOME"] == os.environ["HOME"]
+        return profiles.subprocess.CompletedProcess(args, 1, b'')
+    monkeypatch.setattr(profiles.subprocess, "run", missing)
+    called = tmp_path / "called"
+    executable(tmp_path / "bin/agy", f'Path({str(called)!r}).touch()')
+    assert perform(setup, "agy", "login", confirm_mac_session=True) == "keychain"
+    assert not called.exists()
+    assert not list(profiles.root(setup.home, "agy").glob("profile-*"))
+
+
+@pytest.mark.parametrize("version,standalone", [("1.19.6", False), ("opencode v2.2.5", True)])
+def test_opencode_uses_the_installed_runner_once(setup, home, monkeypatch, tmp_path, version, standalone):
+    executable(tmp_path / "bin/opencode", f"""
+if "--version" in sys.argv:
+    assert "OPENAI_API_KEY" not in os.environ
+    print({version!r})
+else:
+    assert sys.argv[1] == "run" and "--auto" in sys.argv
+    assert ("--standalone" in sys.argv) == {standalone}
+    assert os.environ["OPENAI_API_KEY"] == "test-key"
+    Path("started").touch(exist_ok=False)
+    print("ok")
+""")
+    monkeypatch.setattr(agent_setup, "_check_key", lambda *_: "verified")
+    assert perform(setup, "opencode", "login", provider="openai", key="test-key", model="model") == "verified"
+    home.config.mutate(lambda c: (setattr(c, "cli_agents", ["opencode"]), setattr(c, "cli_agents_full_access", ["opencode"])))
+    task, folder = started(home, agent="opencode")
+    assert settled(home, task)["status"] == "done"
+    assert (folder / "work/started").exists()
