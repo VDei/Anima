@@ -1095,9 +1095,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_sk.add_argument("--all", action="store_true", help="Include archived skills")
     s_sk.set_defaults(func=cmd_skills)
 
-    s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers (Mica <-> Tess)")
+    s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers")
     s_peer.add_argument("action", choices=["list", "add", "remove", "ping"], help="Peer action")
-    s_peer.add_argument("--name", help="Peer name (e.g. 'tess')")
+    s_peer.add_argument("--name", help="Peer name (e.g. 'peer-home')")
     s_peer.add_argument("--url", help="Peer federation listener URL (e.g. http://100.x.y.z:8427 in Tailscale, https:// elsewhere)")
     s_peer.add_argument("--token-env", help="Env var holding the federation token (default: FEDERATION_TOKEN, or the one that the peer already has)")
     s_peer.set_defaults(func=cmd_peer)

@@ -2694,3 +2694,62 @@ test("replacing a custom key can keep the service header", () => withPage({}, as
   assert.equal(sent.header, "");
   assert.equal(sent.auth, "key");
 }));
+
+test("Google Workspace connects multiple selected services in one sign-in", () => withPage({}, async (page, base) => {
+  const submitted = [];
+  await page.addInitScript(() => { window.open = () => null; });
+  const catalog = [
+    { id: "google-gmail", name: "Gmail", auth: "google", url: "https://gmailmcp.googleapis.com/mcp/v1" },
+    { id: "google-calendar", name: "Google Calendar", auth: "google", url: "https://calendarmcp.googleapis.com/mcp/v1" },
+    { id: "google-drive", name: "Google Drive", auth: "google", url: "https://drivemcp.googleapis.com/mcp/v1" },
+  ];
+  await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+    others: { "/api/connections": { catalog, connected: [], sources: {}, checks: [], agents: {} } } });
+  await page.route(base + "/api/connections/catalog/connect", route => {
+    submitted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ticket: "batch-ticket", authorize: "https://accounts.google.com/o/oauth2/v2/auth" } });
+  });
+  await page.route(base + "/api/connections/catalog/finish", route => route.fulfill({
+    json: {
+      id: 10, ids: [10, 11], count: 9,
+      installed: [{ id: 10, service: "google-gmail", count: 5 }, { id: 11, service: "google-calendar", count: 4 }],
+      failed: [],
+      catalog,
+      connected: [
+        { id: 10, service: "google-gmail", url: catalog[0].url, enabled: 1, revision: 1, method: "oauth" },
+        { id: 11, service: "google-calendar", url: catalog[1].url, enabled: 1, revision: 1, method: "oauth" },
+      ],
+    },
+  }));
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  assert.equal(await page.locator('[data-service="google-workspace"]').count(), 1);
+  assert.equal(await page.locator('[data-service="google-gmail"]').count(), 0);
+  await page.fill("#connection-search", "gmail");
+  assert.equal(await page.locator('[data-service="google-workspace"]').count(), 1);
+  await page.click('[data-service="google-workspace"]');
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result:not(:empty)");
+  assert.equal(submitted.length, 0);
+  await page.check('[data-google-service="google-gmail"]');
+  await page.check('[data-google-service="google-calendar"]');
+  const web = { client_id: "app", client_secret: "test-secret", redirect_uris: [base + "/connect/return/google"] };
+  await page.locator("#catalog-google").evaluate((input, web) => {
+    const files = new DataTransfer();
+    files.items.add(new File([JSON.stringify({ web })], "app.json", { type: "application/json" }));
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, web);
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result.ok");
+  assert.deepEqual(submitted[0], {
+    service: "google-workspace",
+    services: ["google-gmail", "google-calendar"],
+    being: "primary",
+    client_id: "app",
+    client_secret: "test-secret",
+  });
+  assert.equal(await page.textContent("#service-status"), "Connected · 2");
+  const summary = await page.textContent(".connection-result.ok");
+  assert.ok(summary.includes("Gmail") && summary.includes("Google Calendar"));
+}));

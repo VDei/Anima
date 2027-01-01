@@ -590,3 +590,93 @@ def test_upgrade_preserves_the_original_google_confirmation_window(tmp_path, ser
         assert "read ok" in second.mcp.resume_tool(aid, "primary")
         assert service[-1][3]["params"]["arguments"] == {"file": "A"}
         assert "unavailable" in second.mcp.resume_tool(aid, "primary")
+
+
+def test_google_workspace_batch_connect_single_oauth_and_resume(catalog, monkeypatch, service):
+    with pytest.raises(CatalogError, match="services"):
+        start(catalog, "google-workspace", services=[], client_id="web-client", client_secret="app-secret")
+    with pytest.raises(CatalogError, match="invalid"):
+        start(catalog, "google-workspace", services=["notion"], client_id="web-client", client_secret="app-secret")
+    with pytest.raises(CatalogError, match="invalid"):
+        start(catalog, "google-workspace", services=["google-gmail"], replace_id=1, client_id="web-client", client_secret="app-secret")
+
+    expected_scopes = [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/calendar.readonly",
+        "https://www.googleapis.com/auth/drive.readonly",
+    ]
+    fetch = Mock(return_value={"access_token": "batch-token", "refresh_token": "batch-refresh",
+                               "scope": " ".join(expected_scopes)})
+    monkeypatch.setattr(mcp_access, "fetch_json", fetch)
+    launch = start(catalog, "google-workspace",
+                   services=["google-gmail", "google-calendar", "google-drive", "google-gmail"],
+                   client_id="web-client", client_secret="app-secret")
+    params = parse_qs(urlsplit(launch["authorize"]).query)
+    assert params["redirect_uri"] == [ORIGIN + CALLBACK + "google"]
+    assert params["scope"] == [" ".join(expected_scopes)]
+    assert "app-secret" not in json.dumps(launch)
+    assert catalog.callback("google", {"state": params["state"], "code": ["once"]})
+    saved = catalog.finish(launch["ticket"], False, ORIGIN)
+    assert fetch.call_count == 1
+    assert [row["service"] for row in saved["installed"]] == ["google-gmail", "google-calendar", "google-drive"]
+    assert saved["failed"] == [] and saved["count"] == 3 and len(saved["ids"]) == 3
+    assert len(saved["connected"]) == 3
+    assert "batch-token" not in json.dumps(saved) and "app-secret" not in json.dumps(saved)
+    assert catalog.finish(launch["ticket"], False, ORIGIN, resume=True) == saved
+    for sid in saved["ids"]:
+        assert "read ok" in catalog.world.mcp.call_tool(sid, "lookup", being_id="primary")
+
+    # Follow-up batch reuses the saved Google OAuth client and blocks duplicates before OAuth.
+    with pytest.raises(CatalogError, match="exists"):
+        start(catalog, "google-workspace", services=["google-gmail", "google-tasks"])
+    follow = start(catalog, "google-workspace", services=["google-tasks", "google-contacts"])
+    follow_params = parse_qs(urlsplit(follow["authorize"]).query)
+    assert follow_params["client_id"] == ["web-client"]
+    assert follow_params["scope"] == [
+        "https://www.googleapis.com/auth/tasks.readonly https://www.googleapis.com/auth/contacts.readonly"
+    ]
+    assert catalog.finish(follow["ticket"], True, ORIGIN)["cancelled"]
+
+
+def test_google_workspace_batch_partial_probe_failure_and_cancel(catalog, monkeypatch):
+    monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "batch-token"}))
+    launch = start(catalog, "google-workspace",
+                   services=["google-gmail", "google-calendar", "google-tasks"],
+                   client_id="web-client", client_secret="app-secret")
+    params = parse_qs(urlsplit(launch["authorize"]).query)
+    assert catalog.callback("google", {"state": params["state"], "code": ["once"]})
+
+    def partial_probe(spec, auth):
+        if "tasksmcp" in spec["url"]:
+            raise RuntimeError("API not enabled")
+        return [{"name": "lookup"}]
+
+    monkeypatch.setattr(catalog.world.mcp, "probe", partial_probe)
+    saved = catalog.finish(launch["ticket"], False, ORIGIN)
+    assert [row["service"] for row in saved["installed"]] == ["google-gmail", "google-calendar"]
+    assert saved["failed"] == ["google-tasks"]
+    assert len(catalog.overview()["connected"]) == 2
+
+    # If all fail probe, raise probe and save nothing.
+    launch2 = start(catalog, "google-workspace", services=["google-tasks", "google-docs"])
+    params2 = parse_qs(urlsplit(launch2["authorize"]).query)
+    assert catalog.callback("google", {"state": params2["state"], "code": ["twice"]})
+    monkeypatch.setattr(catalog.world.mcp, "probe", Mock(side_effect=RuntimeError("down")))
+    with pytest.raises(CatalogError, match="probe"):
+        catalog.finish(launch2["ticket"], False, ORIGIN)
+    assert len(catalog.overview()["connected"]) == 2
+
+    # Cancel during probe installs nothing.
+    launch3 = start(catalog, "google-workspace", services=["google-tasks", "google-docs"])
+    params3 = parse_qs(urlsplit(launch3["authorize"]).query)
+    assert catalog.callback("google", {"state": params3["state"], "code": ["thrice"]})
+
+    def cancel_probe(spec, auth):
+        if catalog.pending.get(launch3["ticket"]):
+            assert catalog.finish(launch3["ticket"], True, ORIGIN)["cancelled"]
+        return [{"name": "lookup"}]
+
+    monkeypatch.setattr(catalog.world.mcp, "probe", cancel_probe)
+    with pytest.raises(CatalogError, match="expired"):
+        catalog.finish(launch3["ticket"], False, ORIGIN)
+    assert len(catalog.overview()["connected"]) == 2 and not catalog.pending

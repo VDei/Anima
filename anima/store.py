@@ -121,8 +121,8 @@ CREATE TABLE IF NOT EXISTS memories (
     access_count INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     superseded_by INTEGER REFERENCES memories(id),
-    source TEXT NOT NULL DEFAULT '',             -- optional origin e.g. 'social:fjord-club'
-    speaker TEXT NOT NULL DEFAULT '',            -- optional speaker name e.g. 'Holo'
+    source TEXT NOT NULL DEFAULT '',             -- optional origin e.g. 'social:community'
+    speaker TEXT NOT NULL DEFAULT '',            -- optional speaker name
     authority TEXT NOT NULL DEFAULT 'self'       -- self | creator | guest | peer | external
 );
 CREATE INDEX IF NOT EXISTS idx_memories_being ON memories(being_id, archived, id DESC);

@@ -178,8 +178,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "importance": {"type": "integer", "description": "Importance from 1 (small) to 5 (core)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional short tags."},
                 "supersedes_id": {"type": "integer", "description": "Optional number of an older memory, [memory #...] in `recall`, that this one corrects or updates (it is kept as outdated, never deleted)."},
-                "source": {"type": "string", "description": "Optional origin of this memory (e.g. 'social:fjord-club', 'book', 'web'). Leave empty for home/self memories."},
-                "speaker": {"type": "string", "description": "Optional name of who said or shared this (e.g. 'Holo', 'Tess'). Keeps others' words distinct from your creator."},
+                "source": {"type": "string", "description": "Optional origin of this memory (e.g. 'social:community', 'book', 'web'). Leave empty for home/self memories."},
+                "speaker": {"type": "string", "description": "Optional name of who said or shared this (e.g. a peer or guest name). Keeps others' words distinct from your creator."},
                 "authority": {"type": "string", "enum": ["self", "creator", "guest", "peer", "external"], "description": "Optional trust level (default 'self', or 'guest'/'external' when speaker is set)."},
             },
             required=["content"],
@@ -508,12 +508,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "message_peer",
         "description": (
-            "Send a message to a federated remote Anima instance over Tailscale (e.g. Mica <-> Tess). "
+            "Send a message to a federated remote Anima instance over Tailscale. "
             "Set expect_reply=false for thank-yous, acknowledgements, or closing notes so the peer is not woken into a polite ping-pong loop."
         ),
         "parameters": _schema(
             {
-                "peer": {"type": "string", "description": "Configured peer name (e.g. 'tess' or 'mica')."},
+                "peer": {"type": "string", "description": "Configured peer name (e.g. 'peer-home')."},
                 "text": {"type": "string", "description": "Your message to the remote peer (up to 4000 characters)."},
                 "topic": {"type": "string", "description": "Optional short topic label (up to 120 characters)."},
                 "thread_id": {"type": "string", "description": "Optional thread ID to continue an ongoing peer exchange (up to 60 characters)."},
