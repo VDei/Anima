@@ -2026,9 +2026,12 @@ CAKE, MILK = "Remind him of the cake.", "Remind him of the milk."
 
 @pytest.mark.parametrize("words", ["Remind him of the bank at {hour} UTC.", "{hour}: remind him of the bank.", "Remind him of the bank today.", "Still remind him of the bank.", "Next: remind him of the bank.", "Remind him of the bank when it is time.", "Remind him of the bank, as he asked.",
                                    "Remember to remind him of the bank.", "Do not forget to remind him of the bank."])
-def test_a_nap_does_not_move_a_plan_that_she_says_again_in_other_small_words(home, words):  # noqa: F811
+def test_a_nap_does_not_move_a_plan_that_she_says_again_in_other_small_words(home, words, monkeypatch):  # noqa: F811
     """At one she took a nap of two hours and said her plan for six once more, with `today` in it, or with its time as the home shows it. He was reminded at
     three, and not at six."""
+    if "today" in words:
+        # Keep the 2-hour nap and 5-hour alarm on the same local day at any UTC run time.
+        _local_hour(home, monkeypatch, 13)
     alarm, _ = goes_to_sleep(home, "Remind me in five hours of the bank.", summary="I will.", wake_in_hours=5, intention=BANK)
     said = words.format(hour=datetime.fromisoformat(alarm).strftime("%Y-%m-%d %H:%M"))
     replies = iter([tool("message_creator", text="I am well."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=said), tool("sleep", summary="Yes.")])
@@ -2036,6 +2039,24 @@ def test_a_nap_does_not_move_a_plan_that_she_says_again_in_other_small_words(hom
     home.handle_creator_input("How are you?", wake_async=False)
     state = home.get_being()["state"]
     assert "bank" in state["intention"] and state["alarm"][:16] == alarm[:16] and in_hours(1.9) < home.get_being()["next_wake_at"] < in_hours(5.1)
+
+
+def _local_hour(home, monkeypatch, hour):
+    offset = (hour - datetime.now(timezone.utc).hour + 12) % 24 - 12
+    zone = timezone(timedelta(hours=offset))
+    monkeypatch.setattr(home.config, "get_timezone", lambda: zone)
+
+
+def test_today_distinguishes_a_nap_from_an_alarm_after_midnight(home, monkeypatch):  # noqa: F811
+    _local_hour(home, monkeypatch, 20)
+    alarm, _ = goes_to_sleep(home, "Remind me in five hours of the bank.", summary="I will.", wake_in_hours=5, intention=BANK)
+    replies = iter([tool("message_creator", text="I am well."),
+                    tool("sleep", summary="Yes.", wake_in_hours=2, intention="Remind him of the bank today."),
+                    tool("sleep", summary="Yes.")])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("How are you?", wake_async=False)
+    state = home.get_being()["state"]
+    assert "bank" in state["intention"] and in_hours(1.9) < state["alarm"] < in_hours(2.1) < alarm
 
 
 @pytest.mark.parametrize("plan, said, at, both", [
