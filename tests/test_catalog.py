@@ -11,7 +11,7 @@ import pytest
 
 from anima.config import Config
 from anima.core.world import World
-from anima.tools import mcp_access, mcp_client
+from anima.tools import google_mcp, mcp_access, mcp_client
 from anima.tools.registry import ToolContext, execute_tool
 from anima.web.catalog import CALLBACK, PRESETS, REGISTRY, Catalog, CatalogError
 
@@ -758,6 +758,10 @@ def test_workspace_renewal_distinguishes_shared_and_service_errors(catalog, monk
     pair, fetch = workspace_pair(catalog, monkeypatch)
     store, mcp = catalog.world.store, catalog.world.mcp
     first, second = pair["ids"]
+    question = {"method": "elicitation/create", "params": {"mode": "form", "message": "Read once?",
+                "requestedSchema": {"properties": {"approval_choice": {"enum": ["ALLOW_ONCE"]}}}}}
+    google_mcp.ask(catalog.world.approvals, mcp.get_server(first), "primary", {"name": "lookup", "arguments": {}},
+                   {"inputRequests": {"approval_choice": question}, "requestState": "sample"}, str)
     assert mcp_access.require_login(store, mcp.get_server(first))
     by_id = {row["id"]: row for row in catalog.overview()["connected"]}
     assert by_id[first]["needs_login"] and not by_id[second]["needs_login"]
@@ -765,6 +769,8 @@ def test_workspace_renewal_distinguishes_shared_and_service_errors(catalog, monk
     with pytest.raises(RuntimeError, match="Reconnect"):
         mcp_access.headers_for(store, mcp.get_server(second))
     assert all(row["needs_login"] for row in catalog.overview()["connected"])
+    assert not store.query("SELECT 1 FROM mcp_confirmations")
+    assert store.query_one("SELECT status FROM pending_approvals WHERE action_type='google_mcp'")["status"] == "expired"
     assert not store.query("SELECT 1 FROM mcp_access WHERE shared_grant IS NOT NULL")
     with pytest.raises(RuntimeError, match="Reconnect"):
         mcp_access.headers_for(store, mcp.get_server(first))

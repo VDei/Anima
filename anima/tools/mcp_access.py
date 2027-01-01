@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 from .. import credentials
 from ..store import Store
+from . import google_mcp
 from .web import _is_public_url, _NoRedirectHandler, _read_bounded, contains_likely_secret, deadline_handlers
 
 
@@ -236,6 +237,9 @@ def _load(store: Store, srv: dict) -> dict:
                                             "AND revision=? AND generation=?", (srv["id"], owner["id"],
                                             row["revision"], row["generation"])).fetchone()
                         if current:
+                            members = c.execute("SELECT server_id FROM mcp_access WHERE grant_owner=?", (owner["id"],)).fetchall()
+                            for member in members:
+                                google_mcp.clear(store, member["server_id"])
                             c.execute("UPDATE mcp_access SET needs_login=1, revision=revision+1, "
                                       "grant_owner=NULL, shared_grant=NULL WHERE grant_owner=?", (owner["id"],))
                 raise
