@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,10 @@ _MAC = sys.platform == "darwin"
 
 class KeychainUnavailable(ValueError):
     """Keep the current account when macOS cannot provide the requested storage."""
+
+
+class FileFallback(KeychainUnavailable):
+    """A managed session has a credentials file and needs to be reconnected."""
 
 
 def shared_login(name: str) -> bool:
@@ -206,11 +211,36 @@ def _check_keychain(env: dict[str, str]) -> None:
     raise KeychainUnavailable("Check the default macOS login keychain and try again.")
 
 
-def check_storage(name: str, folder: Path, info: dict) -> None:
+def check_storage(name: str, folder: Path, info: dict, *, after_run: bool = False) -> None:
     # Some CLI versions silently switch to files when the keychain is locked.
     fallback = {"claude": ".claude/.credentials.json", "codex": ".codex/auth.json"}.get(name)
-    if info.get("mac_keychain") and fallback and os.path.lexists(folder / fallback):
-        raise KeychainUnavailable("The CLI could not save its session in Keychain.")
+    if not info.get("mac_keychain") or not fallback or not os.path.lexists(folder / fallback):
+        return
+    if after_run:
+        # Only a new file under the private profile, never a host or legacy file.
+        directory, filename = fallback.split("/")
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            with ExitStack() as stack:
+                parent = os.open(folder, flags)
+                stack.callback(os.close, parent)
+                fd = os.open(directory, flags, dir_fd=parent)
+                stack.callback(os.close, fd)
+                os.unlink(filename, dir_fd=fd)
+        except OSError:
+            pass
+        else:
+            raise KeychainUnavailable("The CLI could not save its session in Keychain.")
+    raise FileFallback("Reconnect the CLI to use Keychain storage.")
+
+
+@contextmanager
+def watch_storage(name: str, folder: Path, info: dict) -> Iterator[None]:
+    check_storage(name, folder, info)
+    try:
+        yield
+    finally:
+        check_storage(name, folder, info, after_run=True)
 
 
 def session_env(name: str, folder: Path, info: dict) -> dict[str, str]:
@@ -280,6 +310,34 @@ class ActiveTask(Exception):
     pass
 
 
+class SessionBusy(Exception):
+    pass
+
+
+@contextmanager
+def session_guard(home: Path, name: str, *, shared: bool = False) -> Iterator[None]:
+    """Reserve shared Mac sign-in across the web server and terminal.
+
+    Task admission holds a reader lock until the queued row commits. After that
+    require_idle protects the running task without keeping a lock in the CLI.
+    """
+    if not shared_login(name):
+        yield
+        return
+    import fcntl
+    path = root(home, name, create=True) / ".session.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SessionBusy() from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def require_idle(c: Any, name: str) -> None:
     # Cancellation changes the status before the keeper stops and releases its profile.
     if c.execute("SELECT 1 FROM background_tasks t WHERE t.mode='cli' AND t.model=? "
@@ -333,6 +391,21 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
     from ..store import Store
 
     check_home()
+    try:
+        with session_guard(config.home, name):
+            if shared_login(name):
+                with closing(Store(config.db_path)) as store, store.tx() as c:
+                    require_idle(c, name)
+            return _terminal_login(config, name, check_home=check_home)
+    except SessionBusy:
+        raise SystemExit("Another setup is already in progress for this agent.") from None
+    except ActiveTask:
+        raise SystemExit("Wait for the current agent task to finish.") from None
+
+
+def _terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) -> int:
+    from ..store import Store
+
     expected = revision(account(config.home, name))
     exe = program(config.home, name)
     if not exe:
@@ -371,11 +444,11 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
                 print("Complete the sign-in in the CLI, then exit it. In Qwen Code use /auth.")
             if subprocess.run([exe, *cli_args(name, info, args)], cwd=folder, env=env, umask=0o077).returncode:
                 return 1
-            check_storage(name, folder, info)
+            check_storage(name, folder, info, after_run=True)
             if native and status() != "verified":
                 print("Sign-in was not confirmed. Kept the previous profile.")
                 return 1
-        check_storage(name, folder, info)
+        check_storage(name, folder, info, after_run=True)
         if input("Use this signed-in profile for this home? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
         check_home()  # The database may have changed during interactive sign-in.
@@ -384,8 +457,6 @@ def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) ->
             publish(store, config.home, name, {"mode": "terminal", **info}, expected=expected)
         except AccountChanged:
             raise SystemExit("Another sign-in finished first. Kept the newer profile.") from None
-        except ActiveTask:
-            raise SystemExit("Wait for the current agent task to finish.") from None
         except CleanupPending:
             raise SystemExit("Profile saved. Retry removal of the previous profile in Settings.") from None
         finally:

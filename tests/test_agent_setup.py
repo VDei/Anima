@@ -647,3 +647,97 @@ else:
     task, folder = started(home, agent="opencode")
     assert settled(home, task)["status"] == "done"
     assert (folder / "work/started").exists()
+
+
+def test_mac_disconnect_needs_another_confirmation(mac, tmp_path):
+    executable(tmp_path / "bin/agy", 'print("ok")')
+    assert perform(mac, "agy", "disconnect") == "off"
+    assert perform(mac, "agy", "host") == "mac_consent"
+    assert profiles.account(mac.home, "agy")["mode"] == "off"
+    assert perform(mac, "agy", "login", confirm_mac_session=True) == "verified"
+
+
+def test_mac_login_reserves_session_and_releases_on_cancel(mac, tmp_path, home):
+    executable(tmp_path / "bin/agy", """
+if "--status" in sys.argv:
+    print("Error: not signed in")
+    sys.exit(1)
+if "login" in sys.argv:
+    print("https://accounts.google.com/o/oauth2/v2/auth?state=a", flush=True)
+    time.sleep(20)
+""")
+    home.config.mutate(lambda c: setattr(c, "cli_agents", ["agy"]))
+    reply = poll(mac, "agy", mac.handle({"name": "agy", "action": "login", "confirm_mac_session": True}), "url")
+    attempt = home.cli_agents.start(being_id="primary", agent="agy", goal="test")
+    assert not attempt["ok"] and "setup" in attempt["error"]
+    assert not home.store.query("SELECT id FROM background_tasks WHERE mode='cli'")
+    with pytest.raises(SystemExit, match="already in progress"):
+        cli.main(["--home", str(mac.home), "cli-agents", "login", "agy"])
+    mac.handle({"action":"cancel", "name":"agy", "ticket":reply["ticket"]})
+    assert poll(mac, "agy", reply)["result"] == "cancelled"
+    assert perform(mac, "agy", "disconnect") == "off"
+
+
+def test_mac_busy_session_does_not_begin_terminal_login(mac, home, tmp_path, monkeypatch):
+    executable(tmp_path / "bin/agy", "print('ok')")
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected sign-in"))
+    with home.store.tx() as c:
+        sid = c.execute("INSERT INTO background_tasks(being_id,goal,mode,model,status,started_at) "
+                        "VALUES ('primary','sample','cli','agy','running','now')").lastrowid
+    try:
+        assert perform(mac, "agy", "login", confirm_mac_session=True) == "active_task"
+        with pytest.raises(SystemExit, match="current agent task"):
+            cli.main(["--home", str(mac.home), "cli-agents", "login", "agy"])
+    finally:
+        with home.store.tx() as c:
+            c.execute("UPDATE background_tasks SET status='cancelled', ended_at='now' WHERE id=?", (sid,))
+
+
+@pytest.mark.parametrize("reason", ["cancel", "revoke"])
+def test_opencode_probe_rechecks_permission_before_running(setup, home, tmp_path, reason):
+    executable(tmp_path / "bin/opencode", """
+if "--version" in sys.argv:
+    Path("probing").touch()
+    while not Path("resume").exists(): time.sleep(0.03)
+    print("1.19.6")
+else:
+    Path("started").touch()
+    print("unexpected")
+""")
+    home.config.mutate(lambda c: (setattr(c, "cli_agents", ["opencode"]), setattr(c, "cli_agents_full_access", ["opencode"])))
+    task, folder = started(home, agent="opencode")
+    until((folder / "work/probing").exists)
+    if reason == "cancel":
+        home.subagents.cancel(task)
+    else:
+        home.config.mutate(lambda c: setattr(c, "cli_agents_full_access", []))
+    (folder / "work/resume").touch()
+    assert settled(home, task)["status"] == "cancelled"
+    assert not (folder / "work/started").exists()
+
+
+@pytest.mark.parametrize("during", ["status", "task"])
+def test_new_file_fallback_during_refresh_can_recover(mac, home, tmp_path, during):
+    executable(tmp_path / "bin/claude", f"""
+if Path({str(tmp_path / 'fallback')!r}).exists():
+    private = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    private.mkdir(exist_ok=True)
+    (private / ".credentials.json").write_text("test-only")
+print("answer")
+""")
+    assert perform(mac, "claude", "login") == "verified"
+    credentials = Path(profiles.managed_env(mac.home, "claude")["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    flag = tmp_path / "fallback"
+    flag.touch()
+    if during == "status":
+        assert perform(mac, "claude", "check") == "keychain"
+    else:
+        home.config.mutate(lambda c: setattr(c, "cli_agents", ["claude"]))
+        task, _ = started(home, agent="claude")
+        assert settled(home, task)["status"] == "failed"
+    assert not credentials.exists()
+    flag.unlink()
+    assert perform(mac, "claude", "check") == "verified"
+    credentials.write_text("preexisting")
+    assert perform(mac, "claude", "check") == "reconnect"
+    assert credentials.read_text() == "preexisting"

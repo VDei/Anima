@@ -3258,6 +3258,8 @@
         vault: tr("Check access to Anima’s key storage.", "Перевір доступ до сховища ключів Аніми."),
         keychain: tr("Unlock the login keychain on the Mac running Anima and retry. Do not reset it.",
           "Розблокуй в’язку ключів login на Mac, де працює Аніма, і спробуй знову. Не скидай її."),
+        reconnect: tr("Unlock the Mac login keychain and reconnect this account using Switch account.",
+          "Розблокуй в’язку ключів login на Mac і підключи акаунт повторно через «Змінити акаунт»."),
         mac_consent: tr("Confirm using this Mac’s Antigravity account.", "Підтвердь використання акаунта Antigravity на цьому Mac."),
         mac_unavailable: tr("Could not verify the Mac session. Check the network and Keychain access, then try again.",
           "Не вдалося перевірити сесію Mac. Перевір мережу та доступ до в’язки ключів і повтори спробу."),

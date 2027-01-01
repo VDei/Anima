@@ -185,7 +185,9 @@ class CliAgentRunner:
         slot = lock = None
         continuity = TaskContinuityManager(self.store)
         try:
-            with self.store.tx() as c:
+            with agent_profiles.session_guard(config.home, name, shared=True), self.store.tx() as c:
+                if agent_profiles.shared_login(name) and (problem := why_not(config, name)):
+                    return {"ok": False, "error": problem}
                 for same in c.execute("SELECT id FROM background_tasks WHERE being_id=? AND mode='cli' AND model=? AND goal=? AND status IN ('queued','running')",
                                       (being_id, name, shown)).fetchall():
                     if (self.store.kv_get(f"cli_agent:{same['id']}") or {}).get("asked") == asked:
@@ -227,6 +229,8 @@ class CliAgentRunner:
                     continuity.finish_native_job(c, task_id)
                     c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{task_id}",))
                 raise
+        except agent_profiles.SessionBusy:
+            return {"ok": False, "error": "Agent setup is in progress. Try again when it finishes."}
         finally:  # after launch the keeper owns both locks
             for held in (slot, lock):
                 if held is not None:
@@ -482,7 +486,8 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
             return "cancelled", "It was stopped before it began."
     if problem := why_not(config, name):
         return "cancelled", problem
-    options = agent.full if name in config.cli_agents_full_access else agent.limited
+    full_access = name in config.cli_agents_full_access
+    options = agent.full if full_access else agent.limited
     if not agent.stdin and "instructions" in job:
         options = tuple(arg.replace("TASK.md", job["instructions"]) if arg == _IN_FILE else arg for arg in options)
     program = installed(agent, config.home)
@@ -513,6 +518,16 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
             options = (*options[:-1], "--model", model, options[-1])
     if name == "qwen" and secret:
         options = (*options, "--auth-type", "openai", "--model", env["OPENAI_MODEL"])
+
+    def revoked() -> bool:
+        return bool(why_not(config, name, running=True)) or (full_access and name not in config.cli_agents_full_access)
+
+    # A CLI probe can take several seconds. Never start the task on stale approval.
+    config.refresh()
+    if asked_to_stop.is_set():
+        return "interrupted", _CUT_OFF
+    if revoked() or not store.query_one("SELECT 1 FROM background_tasks WHERE id=? AND status='running'", (task_id,)):
+        return "cancelled", "It was stopped before it began."
     with (folder / "goal.md").open("rb") if agent.stdin else open(os.devnull, "rb") as goal:
         cli = subprocess.Popen([program, *options], env=env, cwd=folder / "work", stdin=goal,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True, umask=0o077)
@@ -531,7 +546,7 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
                 config.refresh()
                 if not store.query_one("SELECT 1 FROM background_tasks WHERE id=? AND status='running'", (task_id,)):
                     ended = "cancelled", "It was stopped."
-                elif why_not(config, name, running=True):
+                elif revoked():
                     ended = "cancelled", f"Your creator has switched off {agent.title}."
     gone = _end_all(job["mark"], cli)  # also what a finished CLI has left in the background
     for reader in readers:
@@ -556,7 +571,11 @@ def keep(home: str, task_id: int, slot_fd: int | None = None) -> None:
     try:
         task, job = store.query_one("SELECT * FROM background_tasks WHERE id=?", (task_id,)), store.kv_get(f"cli_agent:{task_id}")
         try:
-            status, error = _run(config, store, task, job, asked_to_stop)
+            name = task["model"]
+            info = agent_profiles.account(config.home, name)
+            folder = agent_profiles.root(config.home, name) / info.get("profile", "")
+            with agent_profiles.watch_storage(name, folder, info):
+                status, error = _run(config, store, task, job, asked_to_stop)
         except Exception as exc:
             log.exception("Task #%s failed", task_id)
             _end_all(job["mark"])

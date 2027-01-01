@@ -180,8 +180,8 @@ def _check_native(job: Job, program: str, folder: Path, env: dict, info: dict) -
         if profiles.interactive_only(help_text):
             return "manual"
     args = profiles.cli_args(name, info, profiles.NATIVE[name][1])
-    code, output = _run(job, [program, *args], folder, env, 20)
-    profiles.check_storage(name, folder, info)
+    with profiles.watch_storage(name, folder, info):
+        code, output = _run(job, [program, *args], folder, env, 20)
     return profiles.native_status(name, code, output)
 
 
@@ -232,6 +232,8 @@ class AgentSetup:
             profiles.cleanup(self.world.store, self.home, name)
             return "cleaned"
         if action in ("disconnect", "host"):
+            if action == "host" and profiles.shared_login(name):
+                raise SetupError("mac_consent")
             self._publish(job, {"mode": "off" if action == "disconnect" else "host"})
             return job.result
         program = profiles.program(self.home, name)
@@ -285,6 +287,8 @@ class AgentSetup:
                         raise SetupError("mac_consent")
                     with self.world.store.tx() as c:
                         profiles.require_idle(c, name)
+                        if profiles.revision(profiles.account(self.home, name)) != job.expected:
+                            raise profiles.AccountChanged()
                 env = profiles.session_env(name, profile, info)
                 current = "signed_out"
                 if name == "agy":
@@ -299,7 +303,7 @@ class AgentSetup:
                     args = profiles.cli_args(name, info, profiles.NATIVE[name][0])
                     code, _ = _run(job, [program, *args], profile, {**env, "BROWSER": "false"}, 600, login=True)
                     job.prompt = {}
-                    profiles.check_storage(name, profile, info)
+                    profiles.check_storage(name, profile, info, after_run=True)
                     if code or _check_native(job, program, profile, env, info) != "verified":
                         raise SetupError("signin_failed")
                 info["mode"] = "native"
@@ -311,15 +315,20 @@ class AgentSetup:
 
     def _worker(self, job: Job, data: dict) -> None:
         try:
-            result = self._operate(job, data)
+            with profiles.session_guard(self.home, job.name, shared=job.action == "check"):
+                result = self._operate(job, data)
         except SetupError as exc:
             result = str(exc)
+        except profiles.SessionBusy:
+            result = "busy"
         except profiles.ActiveTask:
             result = "active_task"
         except profiles.AccountChanged:
             result = "changed"
         except profiles.CleanupPending:
             result = "cleanup_pending"
+        except profiles.FileFallback:
+            result = "reconnect"
         except profiles.KeychainUnavailable:
             result = "keychain"
         except credentials.StorageError:
