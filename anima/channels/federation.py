@@ -1,4 +1,4 @@
-"""Cross-instance Anima Federation over private Tailscale / local HTTP (e.g. Mica <-> Tess).
+"""Cross-instance Anima Federation over private Tailscale / local HTTP.
 
 Security & anti-loop guarantees:
 - Disabled unless `federation_enabled = True`

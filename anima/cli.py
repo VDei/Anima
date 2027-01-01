@@ -61,12 +61,16 @@ def _need_home(cfg: Config, existing: bool | None = None) -> None:
                          "missing now. `anima init` begins a new home.")
 
 
-def _world(args: argparse.Namespace, *, existing: bool | None = None) -> World:
-    cfg = Config.load(args.home)
+def _check_database(cfg: Config, existing: bool | None = None) -> None:
     _need_home(cfg, existing)
     if _is_lost(cfg):
         raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
                          f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
+
+
+def _world(args: argparse.Namespace, *, existing: bool | None = None) -> World:
+    cfg = Config.load(args.home)
+    _check_database(cfg, existing)
     return World(cfg)
 
 
@@ -646,6 +650,11 @@ def cmd_cli_agents(args: argparse.Namespace) -> int:
     from .core.cli_agents import AGENTS, installed, why_not
 
     cfg = Config.load(args.home)
+    if args.action == "login":
+        from .core.agent_profiles import terminal_login
+        if not args.name or os.name == "nt":
+            raise SystemExit("Choose an agent CLI on macOS, Linux or Termux.")
+        return terminal_login(cfg, args.name, check_home=lambda: _check_database(cfg, True))
     if args.action in ("allow", "deny"):
         if not args.name:
             print(f"Name one of: {', '.join(AGENTS)}.", file=sys.stderr)
@@ -659,7 +668,7 @@ def cmd_cli_agents(args: argparse.Namespace) -> int:
     print(f"Agent CLIs: {'ON' if cfg.cli_agents and cfg.server_mode else 'OFF'} ({cfg.config_path})")
     for name, agent in AGENTS.items():
         full = name in cfg.cli_agents and name in cfg.cli_agents_full_access
-        print(f"- {name} ({agent.title}): {installed(agent) or 'not installed'}, "
+        print(f"- {name} ({agent.title}): {installed(agent, cfg.home) or 'not installed'}, "
               + (why_not(cfg, name) or ("allowed with FULL ACCESS" if full else "allowed, writes only in the folder of its task")))
         if full:
             print("  It asks nobody and can read, change and send everything that your account can, also the letters and keys of this home.")
@@ -1060,8 +1069,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_sm.set_defaults(func=cmd_server_mode)
 
     s_ca = sub.add_parser("cli-agents", help="Choose which agent CLIs (Claude Code, Codex, ...) residents may start as background tasks (off by default)")
-    s_ca.add_argument("action", nargs="?", choices=["status", "allow", "deny", "off"], default="status", help="Action (default: status)")
-    s_ca.add_argument("name", nargs="?", choices=["claude", "codex", "agy", "qwen", "opencode"], help="Which CLI (for allow/deny)")
+    s_ca.add_argument("action", nargs="?", choices=["status", "allow", "deny", "off", "login"], default="status", help="Action (default: status)")
+    s_ca.add_argument("name", nargs="?", choices=["claude", "codex", "agy", "qwen", "opencode"], help="Which CLI (for allow/deny/login)")
     s_ca.add_argument("--full-access", action="store_true", help="Switch off the CLI's own limits. It can then do all that your account can")
     s_ca.set_defaults(func=cmd_cli_agents)
 
@@ -1089,9 +1098,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_sk.add_argument("--all", action="store_true", help="Include archived skills")
     s_sk.set_defaults(func=cmd_skills)
 
-    s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers (Mica <-> Tess)")
+    s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers")
     s_peer.add_argument("action", choices=["list", "add", "remove", "ping"], help="Peer action")
-    s_peer.add_argument("--name", help="Peer name (e.g. 'tess')")
+    s_peer.add_argument("--name", help="Peer name (e.g. 'peer-home')")
     s_peer.add_argument("--url", help="Peer federation listener URL (e.g. http://100.x.y.z:8427 in Tailscale, https:// elsewhere)")
     s_peer.add_argument("--token-env", help="Env var holding the federation token (default: FEDERATION_TOKEN, or the one that the peer already has)")
     s_peer.set_defaults(func=cmd_peer)

@@ -2204,6 +2204,80 @@ test("Connections on a phone can check a mailbox, add two keys and save only the
     assert.deepEqual(errors, []);
   }));
 
+test("agent setup installs, authorizes and keeps delegation a separate choice", () =>
+  withPage({ viewport: { width: 390, height: 840 } }, async (page, base) => {
+    const calls = [];
+    await smallHome(page, base, { state: { ui_language: "en", cli_agents: [] },
+      others: { "/api/connections": { sources: {}, checks: [], agents: {
+        codex: { installed: false, mode: "host", package: "@openai/codex" },
+        opencode: { installed: true, mode: "host", full: false },
+      } } } });
+    await page.route(base + "/api/connections/agents", route => {
+      const data = route.request().postDataJSON();
+      calls.push(data);
+      assert.equal(route.request().headers()["x-anima-setup"], "1");
+      const agent = { installed: true, private: true, mode: "host" };
+      const json = data.action === "install" ? { agent, result: "installed" } :
+        data.action === "login" ? { ticket: "ticket", url: "https://auth.openai.com/codex/device", device: "ABCD-12345" } :
+        { result: "verified", agent: { ...agent, mode: "native" } };
+      return route.fulfill({ json });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="codex"]');
+    page.once("dialog", dialog => dialog.accept());
+    await page.click(".agent-setup button.primary");
+    await page.locator(".agent-setup button.primary", { hasText: "Sign in" }).click();
+    assert.equal(await page.textContent(".agent-prompt code"), "ABCD-12345");
+    assert.equal(await page.getAttribute(".agent-prompt a", "href"), "https://auth.openai.com/codex/device");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.equal(await page.locator(".agent-prompt code").count(), 0);
+    assert.ok(!await page.isChecked("#agent-allowed"));
+    assert.deepEqual(calls.map(x => x.action), ["install", "login", "poll"]);
+    await page.click("#connections-back");
+    await page.click('[data-service="opencode"]');
+    assert.ok(await page.isDisabled("#agent-allowed"));
+    assert.ok(await page.isVisible(".agent-setup button.primary"));
+    assert.ok(await page.evaluate(() => document.querySelector("#settings-dialog").scrollWidth <= innerWidth));
+  }));
+
+test("agent setup clears keys on provider changes and cancels abandoned login", () =>
+  withPage({}, async (page, base) => {
+    const calls = [];
+    await smallHome(page, base, { state: { ui_language: "uk" },
+      others: { "/api/connections": { sources: {}, checks: [], agents: {
+        qwen: { installed: true }, agy: { installed: true },
+      } } } });
+    await page.route(base + "/api/connections/agents", route => {
+      const data = route.request().postDataJSON();
+      calls.push(data);
+      const json = data.name === "qwen" ? { result: "verified", agent: { installed: true, mode: "key", model: data.model, provider: data.provider } } :
+        data.action === "cancel" ? { result: "cancelled" } : { ticket: "abc", url: "https://accounts.google.com/o/oauth2/v2/auth?state=a" };
+      return route.fulfill({ json });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="qwen"]');
+    const key = page.locator('.agent-setup input[type="password"]');
+    await key.fill("initial-test-value");
+    await page.selectOption(".agent-setup select", "openai");
+    assert.equal(await key.inputValue(), "");
+    await key.fill("replaced-test-value");
+    await key.press("Enter");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.equal(await key.inputValue(), "");
+    assert.equal(calls[0].provider, "openai");
+    assert.equal(calls[0].key, "replaced-test-value");
+    await page.click("#connections-back");
+    await page.click('[data-service="agy"]');
+    await page.click(".agent-setup button.primary");
+    await page.waitForSelector(".agent-prompt a");
+    const cancellation = page.waitForRequest(r => r.url().endsWith("/agents") && r.postDataJSON().action === "cancel");
+    await page.click("#connections-back");
+    assert.equal((await cancellation).postDataJSON().ticket, "abc");
+    assert.equal(await page.locator(".agent-prompt a").count(), 0);
+  }));
+
 test("Connections restore shared controls, stage removals and keep CLI delegation separate", () => withPage({}, async (page, base) => {
   const errors = [], saves = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -2620,3 +2694,120 @@ test("replacing a custom key can keep the service header", () => withPage({}, as
   assert.equal(sent.header, "");
   assert.equal(sent.auth, "key");
 }));
+
+test("Google Workspace connects multiple selected services in one sign-in", () => withPage({}, async (page, base) => {
+  const submitted = [];
+  await page.addInitScript(() => { window.open = () => null; });
+  const catalog = [
+    { id: "google-gmail", name: "Gmail", auth: "google", url: "https://gmailmcp.googleapis.com/mcp/v1" },
+    { id: "google-calendar", name: "Google Calendar", auth: "google", url: "https://calendarmcp.googleapis.com/mcp/v1" },
+    { id: "google-drive", name: "Google Drive", auth: "google", url: "https://drivemcp.googleapis.com/mcp/v1" },
+  ];
+  await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+    others: { "/api/connections": { catalog, connected: [], sources: {}, checks: [], agents: {} } } });
+  await page.route(base + "/api/connections/catalog/connect", route => {
+    submitted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ticket: "batch-ticket", authorize: "https://accounts.google.com/o/oauth2/v2/auth" } });
+  });
+  await page.route(base + "/api/connections/catalog/finish", route => route.fulfill({
+    json: {
+      id: 10, ids: [10, 11], count: 9,
+      installed: [{ id: 10, service: "google-gmail", count: 5 }, { id: 11, service: "google-calendar", count: 4 }],
+      failed: [],
+      catalog,
+      connected: [
+        { id: 10, service: "google-gmail", url: catalog[0].url, enabled: 1, revision: 1, method: "oauth" },
+        { id: 11, service: "google-calendar", url: catalog[1].url, enabled: 1, revision: 1, method: "oauth" },
+      ],
+    },
+  }));
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  assert.equal(await page.locator('[data-service="google-workspace"]').count(), 1);
+  assert.equal(await page.locator('[data-service="google-gmail"]').count(), 0);
+  await page.fill("#connection-search", "gmail");
+  assert.equal(await page.locator('[data-service="google-workspace"]').count(), 1);
+  await page.click('[data-service="google-workspace"]');
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result:not(:empty)");
+  assert.equal(submitted.length, 0);
+  await page.check('[data-google-service="google-gmail"]');
+  await page.check('[data-google-service="google-calendar"]');
+  const web = { client_id: "app", client_secret: "test-secret", redirect_uris: [base + "/connect/return/google"] };
+  await page.locator("#catalog-google").evaluate((input, web) => {
+    const files = new DataTransfer();
+    files.items.add(new File([JSON.stringify({ web })], "app.json", { type: "application/json" }));
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, web);
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result.ok");
+  assert.deepEqual(submitted[0], {
+    service: "google-workspace",
+    services: ["google-gmail", "google-calendar"],
+    being: "primary",
+    client_id: "app",
+    client_secret: "test-secret",
+  });
+  assert.equal(await page.textContent("#service-status"), "Connected · 2");
+  const summary = await page.textContent(".connection-result.ok");
+  assert.ok(summary.includes("Gmail") && summary.includes("Google Calendar"));
+}));
+
+test("agent settings can disconnect without an executable and distinguish saved profiles from a live session", () =>
+  withPage({}, async (page, base) => {
+    const agents = {
+      qwen: { installed: false, private: true, mode: "key", package: "@qwen-code/qwen-code" },
+      codex: { installed: true, mode: "native", checked: false },
+    };
+    await smallHome(page, base, { state: { ui_language: "en" },
+      others: { "/api/connections": { sources: {}, checks: [], agents } } });
+    const calls = [];
+    await page.route(base + "/api/connections/agents", route => {
+      calls.push(route.request().postDataJSON().action);
+      return route.fulfill({ json: { result: "off", agent: { ...agents.qwen, mode: "off" } } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="codex"]');
+    assert.equal(await page.textContent("#service-status"), "Sign in");
+    await page.click("#connections-back");
+    await page.click('[data-service="qwen"]');
+    assert.ok(await page.locator(".agent-setup button", { hasText: "Reinstall CLI" }).isVisible());
+    page.once("dialog", dialog => dialog.accept());
+    const disconnect = page.locator(".agent-setup button", { hasText: "Disconnect" });
+    await disconnect.click();
+    await disconnect.waitFor({ state: "detached" });
+    assert.deepEqual(calls, ["disconnect"]);
+  }));
+
+test("Google Workspace asks for confirmation again when the selection changes", () =>
+  withPage({}, async (page, base) => {
+    const catalog = ["gmail", "calendar", "tasks"].map(name => ({
+      id: "google-" + name, name, auth: "google", url: "https://" + name + "mcp.googleapis.com/mcp/v1",
+    }));
+    const connected = [{ id: 8, service: catalog[0].id, url: catalog[0].url, enabled: 1, method: "oauth" }];
+    await page.addInitScript(() => { window.open = () => null; });
+    await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+      others: { "/api/connections": { catalog, connected, sources: {}, checks: [], agents: {} } } });
+    const requests = [];
+    await page.route(base + "/api/connections/catalog/connect", route => {
+      requests.push(route.request().postDataJSON().services);
+      return route.fulfill({ json: { ticket: "retry-" + requests.length, authorize: "https://accounts.google.com/o/oauth2/v2/auth" } });
+    });
+    await page.route(base + "/api/connections/catalog/finish", route => route.fulfill({
+      json: { retry: ["google-calendar"], failed: ["google-tasks"] },
+    }));
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="google-workspace"]');
+    await page.click("#google-select-all");
+    await page.click("#catalog-connect");
+    await page.getByText("Nothing saved.", { exact: false }).waitFor();
+    assert.ok(await page.isChecked('[data-google-service="google-calendar"]'));
+    assert.ok(!await page.isChecked('[data-google-service="google-tasks"]'));
+    assert.equal(requests.length, 1);
+    await page.click("#catalog-connect");
+    await page.waitForSelector(".connection-result a");
+    assert.deepEqual(requests[1], ["google-calendar"]);
+  }));

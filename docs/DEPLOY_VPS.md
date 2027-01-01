@@ -468,7 +468,9 @@ Delegation requires **Server Mode** and an allowed CLI. The allowed list starts 
 
 **1. Choose the account.** Use a dedicated service user such as `anima` from section 2. A CLI may read files available to that user, including the home’s letters and configuration. Give the agent only the intended inputs and use an account with an appropriate spending limit. Never run the home as root. OpenCode requires explicit full access.
 
-**2. Check the service environment.** Install the program as that user. The example uses Codex. Run these commands with the home’s virtual environment active and the same `ANIMA_HOME` as the service.
+**2. Install and sign in.** Open the web UI through the SSH tunnel and follow [Connecting an agent](CLI_AGENT_NOTES.md#connecting-an-agent). CLI setup requests require a loopback connection to the UI server. Keep an access-controlled proxy private. The home stores managed programs and sign-ins under `agent-clis/`. Include that directory in private backups. The service account needs Node.js and npm to install Claude Code, Codex, Qwen Code or OpenCode, and bash and curl for Antigravity.
+
+**Using an existing host profile.** Install the program as that user. The example uses Codex. Run these commands with the home’s virtual environment active and the same `ANIMA_HOME` as the service.
 
 ```bash
 command -v codex
@@ -476,7 +478,7 @@ anima server-mode status
 anima cli-agents status
 ```
 
-The CLI’s directory must be on the service’s `PATH`. A program visible to an interactive shell can still be missing from the service. For a manually configured service, see section 6. For the installer from section 6a, use a shell that can find the CLI and reinstall with the original `--mode` during the [maintenance window](#9-updating-a-running-home).
+For a host installation the CLI’s directory must be on the service’s `PATH`. A program visible to an interactive shell can still be missing from the service. For a manually configured service, see section 6. For the installer from section 6a, use a shell that can find the CLI and reinstall with the original `--mode` during the [maintenance window](#9-updating-a-running-home).
 
 **3. Sign in as the service user.** The home’s `anima chatgpt connect` and the external Codex CLI use separate sign-ins. Check the installed program’s help if its login options differ.
 
@@ -488,7 +490,7 @@ The CLI’s directory must be on the service’s `PATH`. A program visible to an
 | Qwen Code | A key in its settings | `~/.qwen/settings.json` |
 | OpenCode | `opencode auth login` | `~/.local/share/opencode/` |
 
-`cli_agents_env` in `config.json` contains variable **names**, for example `"cli_agents_env": ["HTTPS_PROXY"]`. Every allowed CLI and its children receive the selected values if present. Prefer each CLI’s own sign-in over sharing credentials with other programs.
+`cli_agents_env` in `config.json` contains variable **names**, for example `"cli_agents_env": ["HTTPS_PROXY"]`. Allowed CLIs using the host profile and their children receive the selected values if present. A private profile uses its own credentials. Prefer each CLI’s own sign-in over sharing credentials with other programs.
 
 **4. Check the CLI in an empty directory.** This optional check makes a real request and may consume quota. The subshell keeps your current directory unchanged.
 

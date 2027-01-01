@@ -122,7 +122,7 @@ class Catalog:
         entries = self.world.store.query(
             "SELECT COALESCE(a.service, 'legacy') AS service, s.id, s.name, s.url, s.enabled, "
             "s.last_error != '' OR COALESCE(a.needs_login,0) AS trouble, a.needs_login, "
-            "COALESCE(a.revision,0) AS revision, a.method, "
+            "COALESCE(a.revision,0) AS revision, a.method, a.grant_owner, "
             "(s.allow_private=0 AND s.env_keys='[]' AND s.headers='{}') AS editable "
             "FROM mcp_servers s LEFT JOIN mcp_access a ON a.server_id=s.id "
             "WHERE s.transport='http' ORDER BY s.name")
@@ -165,6 +165,8 @@ class Catalog:
 
     def connect(self, data: dict, origin: str) -> dict:
         service = data.get("service")
+        if service == "google-workspace":
+            return self._connect_google_batch(data, origin)
         if service == "custom":
             url, method = data.get("url"), data.get("auth")
             if not access.endpoint(url) or method not in ("auto", "public", "bearer", "oauth", "key"):
@@ -226,6 +228,35 @@ class Catalog:
             raise
         return self.install(service, spec, auth, tools)
 
+    def _connect_google_batch(self, data: dict, origin: str) -> dict:
+        if "replace_id" in data:
+            raise CatalogError("invalid")
+        raw = data.get("services")
+        if not isinstance(raw, list):
+            raise CatalogError("services")
+        selected: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or item not in PRESETS or PRESETS[item][2] != "google":
+                raise CatalogError("invalid")
+            if item not in selected:
+                selected.append(item)
+        if not selected:
+            raise CatalogError("services")
+        specs: list[tuple[str, dict]] = []
+        try:
+            for svc_id in selected:
+                _, url, _ = PRESETS[svc_id]
+                spec = self.world.mcp.validate_spec(name="mcp-" + svc_id, transport="http", url=url,
+                                                    resolve_dns=False, allowed_beings=[data["being"]])
+                if not spec["allowed_beings"]:
+                    raise ValueError()
+                specs.append((svc_id, spec))
+        except (ValueError, KeyError, TypeError):
+            raise CatalogError("address") from None
+        for _, spec in specs:
+            self._check(spec)
+        return self.authorize("google-workspace", "google", specs[0][1], data, origin, batch=specs)
+
     def probe(self, spec: dict, auth: dict) -> list:
         try:
             if auth.get("client", {}).get("token_endpoint") == "https://oauth2.googleapis.com/token":
@@ -246,7 +277,7 @@ class Catalog:
             self._check(spec)
             if "_replace" in spec:
                 server = self._replacement(*spec["_replace"])
-                self.world.mcp.clear_confirmations(server["id"])
+                self.world.mcp.release_access(server["id"])
             else:
                 server = self.world.mcp.add_server(**spec, resolve_dns=False)
             try:
@@ -257,7 +288,33 @@ class Catalog:
             self.world.mcp._note(server, tools, "")
             return {"id": server["id"], "count": len(tools), **self.overview()}
 
-    def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *, hints: dict | None = None) -> dict:
+    def install_batch(self, items: list[tuple[str, dict, list]], auth: dict) -> dict:
+        if not items:
+            raise CatalogError("empty")
+        installed: list[dict] = []
+        grant_owner = None
+        total = 0
+        with self.world.store.tx():
+            for service, spec, tools in items:
+                if not tools:
+                    raise CatalogError("empty")
+                self._check(spec)
+                server = self.world.mcp.add_server(**spec, resolve_dns=False)
+                try:
+                    if len(items) > 1 and grant_owner is None:
+                        grant_owner = server["id"]
+                    access.save(self.world.store, server, service, auth, grant_owner=grant_owner)
+                except Exception:
+                    raise CatalogError("storage") from None
+                server = self.world.mcp.get_server(server["id"])
+                self.world.mcp._note(server, tools, "")
+                installed.append({"id": server["id"], "service": service, "count": len(tools)})
+                total += len(tools)
+            return {"id": installed[0]["id"], "ids": [row["id"] for row in installed],
+                    "installed": installed, "failed": [], "count": total, **self.overview()}
+
+    def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *,
+                  hints: dict | None = None, batch: list[tuple[str, dict]] | None = None) -> dict:
         google = method == "google"
         route = "google" if google else service
         redirect = _redirect(origin, route)
@@ -279,7 +336,12 @@ class Catalog:
             client["token_endpoint"] = "https://oauth2.googleapis.com/token"
             authorize = "https://accounts.google.com/o/oauth2/v2/auth"
             issuer, required = "https://accounts.google.com", False
-            scopes = GOOGLE[service.removeprefix("google-")][2].split()
+            target_services = [svc_id for svc_id, _ in batch] if batch else [service]
+            scopes: list[str] = []
+            for svc_id in target_services:
+                for name in GOOGLE[svc_id.removeprefix("google-")][2].split():
+                    if name not in scopes:
+                        scopes.append(name)
             params.update(access_type="offline", prompt="consent",
                           scope=" ".join("https://www.googleapis.com/auth/" + s for s in scopes))
         else:
@@ -302,7 +364,7 @@ class Catalog:
                 raise CatalogError("busy")
             self.pending[ticket] = dict(state=state, verifier=verifier, redirect=redirect, origin=origin, route=route,
                                         issuer=issuer, required=required, client=client, spec=spec, service=service,
-                                        until=time.monotonic() + 600)
+                                        batch=batch, until=time.monotonic() + 600)
         return {"authorize": authorize + "?" + urlencode(params), "ticket": ticket}
 
     def _expire(self):
@@ -336,10 +398,21 @@ class Catalog:
         with self.lock:
             self._expire()
             if resume and not cancel and ticket in self.completed:
-                _, owner, sid, revision, count = self.completed[ticket]
+                _, owner, kind, payload = self.completed[ticket]
                 if owner != origin:
                     raise CatalogError("expired")
+                if kind == "retry":
+                    return payload
                 state = self.overview()
+                if kind == "batch":
+                    records, failed, total = payload
+                    if not all(any(row["id"] == rec["id"] and row["revision"] == rec["revision"]
+                                   for row in state["connected"]) for rec in records):
+                        raise CatalogError("changed")
+                    installed = [{"id": rec["id"], "service": rec["service"], "count": rec["count"]} for rec in records]
+                    return {"id": installed[0]["id"], "ids": [rec["id"] for rec in installed],
+                            "installed": installed, "failed": list(failed), "count": total, **state}
+                sid, revision, count = payload
                 if not any(row["id"] == sid and row["revision"] == revision for row in state["connected"]):
                     raise CatalogError("changed")
                 return {"id": sid, "count": count, **state}
@@ -357,7 +430,12 @@ class Catalog:
         try:
             if not item["code"]:
                 raise CatalogError("denied")
-            self._check(item["spec"])
+            batch = item.get("batch")
+            if batch:
+                for _, spec in batch:
+                    self._check(spec)
+            else:
+                self._check(item["spec"])
             try:
                 auth = access.exchange(item["client"], grant_type="authorization_code", code=item["code"],
                                        code_verifier=item["verifier"], redirect_uri=item["redirect"])
@@ -365,6 +443,49 @@ class Catalog:
                 raise CatalogError("permissions") from None
             except Exception:
                 raise CatalogError("exchange") from None
+            if batch:
+                ready: list[tuple[str, dict, list]] = []
+                failed: list[str] = []
+                saw_probe_error = False
+                for svc_id, spec in batch:
+                    with self.lock:
+                        self._expire()
+                        if ticket not in self.pending:
+                            raise CatalogError("expired")
+                    try:
+                        tools = self.probe(spec, auth)
+                    except CatalogError:
+                        saw_probe_error = True
+                        failed.append(svc_id)
+                        continue
+                    if tools:
+                        ready.append((svc_id, spec, tools))
+                    else:
+                        failed.append(svc_id)
+                if not ready:
+                    raise CatalogError("probe" if saw_probe_error else "empty")
+                # Back or Cancel may have been pressed while the provider was responding.
+                with self.lock:
+                    self._expire()
+                    if not self.pending.get(ticket):
+                        raise CatalogError("expired")
+                    if failed:
+                        # Only a new Google consent can narrow a grant. Keep no tokens for this attempt.
+                        retry = {"retry": [service for service, _, _ in ready], "failed": failed}
+                        if len(self.completed) >= 128:
+                            self.completed.pop(next(iter(self.completed)))
+                        self.completed[ticket] = (time.monotonic() + 180, origin, "retry", retry)
+                        return retry
+                    item["committing"] = True
+                response = self.install_batch(ready, auth)
+                revisions = {row["id"]: row["revision"] for row in response["connected"]}
+                records = [{**rec, "revision": revisions[rec["id"]]} for rec in response["installed"]]
+                with self.lock:
+                    if len(self.completed) >= 128:
+                        self.completed.pop(next(iter(self.completed)))
+                    self.completed[ticket] = (time.monotonic() + 180, origin, "batch",
+                                              (records, list(failed), response["count"]))
+                return response
             tools = self.probe(item["spec"], auth)
             # Back or Cancel may have been pressed while the provider was responding.
             with self.lock:
@@ -378,7 +499,7 @@ class Catalog:
             with self.lock:
                 if len(self.completed) >= 128:
                     self.completed.pop(next(iter(self.completed)))
-                self.completed[ticket] = (time.monotonic() + 180, origin, sid, revision, len(tools))
+                self.completed[ticket] = (time.monotonic() + 180, origin, "single", (sid, revision, len(tools)))
             return response
         finally:
             with self.lock:

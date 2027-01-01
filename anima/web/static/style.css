@@ -1587,6 +1587,37 @@ details summary {
 .catalog-field { gap: 4px; }
 .catalog-field input, .catalog-field select { min-width: 0; width: 100%; max-width: 100%; }
 .catalog-address { display: block; padding: 10px; background: var(--bg-subtle); border-radius: 8px; overflow-wrap: anywhere; font-size: 13px; }
+.google-picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.google-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.google-option:hover { background: var(--bg-subtle); }
+.google-option:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.google-option input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); flex: none; margin: 0; }
+.google-option-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.google-option-copy strong { font-size: 13.5px; line-height: 1.25; }
+.google-option-copy .muted { font-size: 11.5px; }
+.google-connected-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.google-connected-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.google-connected-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.google-connected-info strong { font-size: 14px; }
+@media (max-width: 600px) { .google-picker { grid-template-columns: 1fr; } }
 .catalog-form button, #service-fields .connection-result button { align-self: flex-start; }
 #connection-list .settings-group-title { margin-top: 12px; }
 .connection-group {
@@ -1632,6 +1663,13 @@ details summary {
 .connection-result { font-size: 13px; color: var(--ink); }
 .connection-result.ok { color: var(--ok); font-weight: 600; }
 #service-fields { overflow-wrap: anywhere; }
+.agent-setup, .agent-prompt:not(:empty) { display: grid; gap: 12px; min-width: 0; }
+.agent-prompt:not(:empty) { border-left: 2px solid var(--accent); padding-inline-start: 14px; }
+.agent-setup .row, .agent-prompt .row { flex-wrap: wrap; }
+.agent-setup details[open] { display: grid; gap: 10px; }
+.agent-setup > button, .agent-prompt button { justify-self: start; }
+.agent-prompt code { font-size: 18px; letter-spacing: 0.06em; }
+.agent-prompt:empty, .agent-setup .row:empty, #service-fields button[hidden] { display: none; }
 @media (max-width: 600px) {
   #settings-dialog .modal-sub { display: none; }
   #settings-dialog .settings-pane { padding: 14px; }

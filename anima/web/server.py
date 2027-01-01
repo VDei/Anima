@@ -36,6 +36,7 @@ from ..tools.connectors import needs_a_shell
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, encode_rfc5987_header_value, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
 from . import catalog, connections
+from .agent_setup import AgentSetup, SetupError
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
@@ -89,8 +90,10 @@ def _would_do_nothing(data: dict[str, Any], world: World) -> str:
 
 def _make_handler(world: World, telegram: TelegramBridge | None):
     directory = catalog.Catalog(world)
+    setup_agents = AgentSetup(world)
 
     class Handler(BaseHTTPRequestHandler):
+        agent_setup = setup_agents
         protocol_version = "HTTP/1.1"
         timeout = 60  # a phone that has gone out of reach never closes its connections, and each of them takes one of the files that the home may open
 
@@ -877,6 +880,24 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self._send_json({"ok": True, "computer_use": st})
                 return
 
+            if path == "/api/connections/agents":
+                # Never turn the unauthenticated public listener into an installer.
+                # A local tunnel or a trusted reverse proxy on loopback works on a remote home.
+                origin = self.headers.get("Origin", "")
+                host = self.headers.get("Host", "").lower()
+                if (self.headers.get("X-Anima-Setup") != "1" or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                        or (origin and urllib.parse.urlsplit(origin).netloc.lower() != host and
+                            self.headers.get("Sec-Fetch-Site") != "same-origin")):
+                    self._send_json({"result": "local_only"}, 403)
+                    return
+                try:
+                    self._send_json(self.agent_setup.handle(data))
+                except SetupError as exc:
+                    self._send_json({"result": str(exc)})
+                except Exception:
+                    self._send_json({"result": "unavailable"}, 400)
+                return
+
             if path.startswith("/api/connections/catalog/"):
                 action = path.removeprefix("/api/connections/catalog/")
                 origin = self.headers.get("Origin") or f"http://127.0.0.1:{self.server.server_port}"
@@ -1191,6 +1212,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 class _WebHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def server_close(self) -> None:
+        self.RequestHandlerClass.agent_setup.close()
+        super().server_close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):  # a browser that closes or reloads the page hangs up

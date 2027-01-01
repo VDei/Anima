@@ -4,6 +4,28 @@ A resident can use `background_task` for read-only research or `cli_agent` for a
 
 Start with [the list of supported agents](../README.md#agent-clis). For a service, follow [the server setup guide](DEPLOY_VPS.md#7a-agent-clis-on-a-server-optional) so the service account can find the program and use its own sign-in. These examples assume Server Mode is already on. Every external run can use the account’s quota.
 
+## Connecting an agent
+
+Use **Settings → Connections → Background agents** from localhost, including through a private SSH tunnel. The service runs the installer and CLI under its own OS account. The browser never needs a local copy of the agent. Use a separate service user on a shared machine.
+
+1. Choose a CLI already on the service PATH or select **Install for Anima**. The private copy takes precedence for this home. Confirm the package name or Google installer URL. Anima checks the executable with `--version` before using it. The four npm packages need Node.js and npm on the service PATH. Google’s installer needs bash and curl. Platform support, particularly on Android, depends on the vendor.
+2. Connect an account using the table below. Installation and account changes take effect immediately. Finish any running task before switching accounts. If the provider requires an interactive terminal, run `anima cli-agents login NAME` as the service user, finish the sign-in, exit the CLI and confirm. Use `anima --home /path/to/home cli-agents login NAME` for a custom home.
+3. To delegate, enable **Allow background tasks** and save the settings. Server Mode must be enabled. For OpenCode, review the unrestricted access warning before granting permission on the host. Connecting an account never grants this permission.
+
+| Agent | Sign-in from Settings | Interactive option |
+|---|---|---|
+| Claude Code | Open the Claude authorization link. Paste the code if prompted. | `anima cli-agents login claude` |
+| Codex | Open the device page and enter the short code. Enable device login in ChatGPT if required. | `anima cli-agents login codex` |
+| Antigravity | Follow the Google link and paste the returned code. Some versions only have the interactive UI. | `anima cli-agents login agy` |
+| Qwen Code | Choose Alibaba Cloud International or OpenAI, enter a model ID and key. | `anima cli-agents login qwen`, then `/auth` |
+| OpenCode | Choose OpenAI, Anthropic or OpenCode Go and supply that provider’s model ID and key. | `anima cli-agents login opencode` opens the provider menu. |
+
+Checks use CLI status or a read-only provider request. A successful key check does not guarantee model entitlement or remaining quota. Check a delegated task separately. Browser sign-in attempts expire after ten minutes. Leaving the dialog cancels a pending login. A failed replacement leaves the current account in place.
+
+Each home uses `agent-clis/<name>/` for its private runtime and profile. Existing PATH installations and host sign-ins remain available. New profiles use a private HOME and configuration directories. API keys saved in this form use Anima’s encrypted credential storage and go to the selected CLI via its environment. Vendor login sessions use the CLI’s own storage, which may include the OS keychain. Profiles share the same OS identity. Keep backups private.
+
+**Disconnect** removes the home’s profile and stops new delegations to this agent until you sign in again or explicitly select **Use host profile**. To revoke access at the provider, use that provider’s account controls. To revoke delegation, clear the checkbox and save.
+
 ## Delegation examples
 
 The quoted requests go in chat. Each JSON block shows arguments the resident can pass to the named tool. Only the `bash` blocks are terminal commands. The examples use fictional data.
@@ -115,7 +137,7 @@ Use `anima cli-agents status` to see which home configuration is in use, what is
 | `cli_agents_full_access` | `[]` | Additional per-program permission. OpenCode requires it. The Web UI cannot grant it. |
 | `cli_agents_minutes` | `30` | Maximum runtime per task in minutes. A positive request is bounded by the home limit with a minimum of one minute. |
 | `cli_agents_max_concurrent` | `1` | Simultaneous CLI jobs across all residents. The home counts read-only background helpers separately. |
-| `cli_agents_env` | `[]` | Extra variable names forwarded to every allowed CLI and its children. Keep this list short. |
+| `cli_agents_env` | `[]` | Extra variable names forwarded to CLIs using the host profile and their children. Keep this list short. |
 
 `anima cli-agents deny codex` withdraws Codex access. `anima cli-agents off` clears the allowed programs and full-access permissions. A running keeper checks for withdrawn access and stops the affected job. To return Codex to limited mode, run `anima cli-agents allow codex` again without `--full-access`.
 

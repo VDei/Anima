@@ -520,12 +520,17 @@ class MCPManager:
         with self._challenge_lock:
             self._challenges.pop(sid, None)
 
+    def release_access(self, sid: int) -> None:
+        # Called within the transaction that removes or replaces this server.
+        for member in mcp_access.release_group(self.store, sid) or [sid]:
+            self.clear_confirmations(member)
+
     def remove_server(self, ref: str | int) -> bool:
         srv = self.get_server(ref)
         if not srv:
             return False
         with self.store.tx() as c:
-            self.clear_confirmations(int(srv["id"]))
+            self.release_access(int(srv["id"]))
             cur = c.execute("DELETE FROM mcp_servers WHERE id = ?", (int(srv["id"]),))
             self.store.after_commit(self.on_change)
             return cur.rowcount > 0

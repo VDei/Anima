@@ -187,7 +187,7 @@
       mcp_pages_hint: "Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it. A server that can write in a folder that holds the home can change every switch.",
       mcp_add_title: "Add MCP Server (stdio or HTTP)",
       mcp_connect_btn: "Add & Sync Tools",
-      fed_heading: "Cross-Instance Federation (Mica ↔ Tess)",
+      fed_heading: "Cross-Instance Federation",
       theme_label: "Appearance Theme",
       theme_auto: "Auto (System)",
       theme_light: "Warm Alabaster (Light)",
@@ -579,7 +579,7 @@
       mcp_pages_hint: "Через сервер, який відкриває вебсторінки, кожен мешканець може прочитати цю сторінку з усіма листами, а через браузер і вирішувати на ній. Сервер, який може писати в папці, де лежить дім, може змінити будь-який перемикач.",
       mcp_add_title: "Додати MCP-сервер (stdio або HTTP)",
       mcp_connect_btn: "Додати і Синхронізувати",
-      fed_heading: "Федерація між інстансами (Міка ↔ Тес)",
+      fed_heading: "Федерація між інстансами",
       theme_label: "Тема інтерфейсу",
       theme_auto: "Авто (Система)",
       theme_light: "Теплий алебастр (Світла)",
@@ -718,7 +718,7 @@
       enable_life_checkin: "М'які життєві check-in за щоденником",
       enable_connectors: "Увімкнути конектори Календаря, Пошти, GitHub і MCP-сервери",
       enable_connectors_desc: "Для пошти це лише її власний погляд у скриньку. Чи читає скриньку дім, вирішують два перемикачі нижче",
-      enable_federation: "Увімкнути захищену федерацію по Tailscale (Міка ↔ Тес)",
+      enable_federation: "Увімкнути захищену федерацію по Tailscale",
       federation_hint: "Порт відкривається, щойно задано токен, типово 127.0.0.1:8427. В обох домівках потрібен однаковий токен. Для Tailscale вкажи як адресу IP цього пристрою в мережі Tailscale. Писати сюди може кожна домівка з цим токеном. Щоб закрити доступ якійсь із них назавжди, задай новий токен.",
       starter_briefing: "Запустити ранковий брифінг",
       starter_critique: "Розбери мою ідею критично",
@@ -2828,6 +2828,26 @@
         "google-chat": "чат", notion: "нотатки ноушн", atlassian: "джира", linear: "issues задачі",
       }[s.id] || ""),
     }));
+    const googleItems = items.filter(s => s.auth === "google");
+    const googleGroup = googleItems.length > 1 ? [{
+      id: "google-workspace",
+      name: "Google Workspace",
+      catalog: true,
+      noKey: true,
+      googleBundle: true,
+      auth: "google",
+      googleServices: googleItems,
+      sub: (() => {
+        const active = googleItems.filter(s => s.link);
+        if (active.length) {
+          const names = active.map(s => s.name.replace(/^Google /, "")).slice(0, 4).join(", ");
+          const extra = active.length > 4 ? ` +${active.length - 4}` : "";
+          return names + extra + tr(" · Read only", " · Лише читання");
+        }
+        return "Gmail · Calendar · Drive · Docs · Sheets · Tasks…";
+      })(),
+      aliases: googleItems.map(s => [s.id, s.name, s.url, s.aliases].join(" ")).join(" "),
+    }] : googleItems;
     return [
       [tr("Your MCP services", "Власні сервіси MCP"), linked.filter(s => !items.some(i => i.link === s)).map(s => ({
         id: "linked-" + s.id, name: s.name, catalog: true, noKey: true, link: s, url: s.url,
@@ -2836,7 +2856,7 @@
         aliases: presets.find(p => p.url === s.url)?.name,
       }))],
       [tr("Work & projects", "Робота й проєкти"), items.filter(s => s.auth === "oauth")],
-      ["Google Workspace", items.filter(s => s.auth === "google")],
+      ["Google Workspace", googleGroup],
       [tr("Development & payments", "Розробка й платежі"), items.filter(s => ["key", "bearer"].includes(s.auth))],
       [tr("Web & documentation", "Веб і документація"), items.filter(s => s.auth === "public")],
     ];
@@ -2886,7 +2906,8 @@
         for (const item of response.items) {
           group.append(el("button", { type: "button", class: "connection-row",
             onclick: () => {
-              const preset = catalogGroups().flatMap(([, services]) => services).find(s => s.url === item.url);
+              const preset = catalogGroups().flatMap(([, services]) => services)
+                .find(s => s.url === item.url || s.googleServices?.some(g => g.url === item.url));
               if (preset) showService(preset);
               else custom(item);
             } },
@@ -2911,7 +2932,7 @@
   function connectionGroups() {
     const api = tr("API key", "API-ключ"), token = tr("Access token", "Токен доступу");
     const local = tr("Server URL and optional key", "Адреса сервера й необов’язковий ключ");
-    const login = tr("Sign in on the host", "Вхід на комп’ютері Аніми");
+    const login = tr("Install and sign in", "Встановлення та вхід");
     const tts = (id, name) => ({ id, name, sub: tr("Voice synthesis", "Озвучення тексту"), url: "https://console.cloud.google.com/apis/credentials" });
     return [
       [tr("Mail & messages", "Пошта й повідомлення"), [
@@ -2966,6 +2987,14 @@
 
   function connectionStatus(service) {
     const id = service.id;
+    if (service.googleBundle) {
+      const linked = (service.googleServices || []).filter(s => s.link);
+      if (!linked.length) return "";
+      if (linked.some(s => s.link.needs_login)) return tr("Sign in again", "Увійди знову");
+      if (linked.some(s => s.link.trouble)) return tr("Check access", "Перевір доступ");
+      if (linked.every(s => !s.link.enabled)) return tr("Off", "Вимкнено");
+      return tr("Connected", "Підключено") + " · " + linked.length;
+    }
     if (service.catalog) return !service.link ? "" : !service.link.enabled ? tr("Off", "Вимкнено") :
       service.link.needs_login ? tr("Sign in again", "Увійди знову") : service.link.trouble ? tr("Check access", "Перевір доступ") : tr("Connected", "Підключено");
     if (removedCredentials.has(id)) return tr("Will remove", "До видалення");
@@ -2973,8 +3002,15 @@
     if (connectionInfo.sources[id] === "saved") return tr("Saved", "Збережено");
     if (connectionInfo.sources[id] === "external") return tr("External", "Задано окремо");
     if (id === "chatgpt" && homeState?.chatgpt?.connected) return tr("Signed in", "Вхід виконано");
-    if (id === "opencode" && !connectionInfo.agents[id]?.full) return tr("Full access required", "Потрібен повний доступ");
-    if (service.command) return connectionInfo.agents[id]?.installed ? tr("Installed", "Встановлено") : tr("Not found", "Не знайдено");
+    if (service.command) {
+      const agent = connectionInfo.agents[id] || {};
+      if (!agent.installed) return tr("Not installed", "Не встановлено");
+      if (agent.mode === "off" || agent.checked === false) return tr("Sign in", "Увійти");
+      if (agent.checked) return tr("Signed in", "Вхід виконано");
+      if (agent.mode === "key") return tr("Key saved", "Ключ збережено");
+      if (["native", "terminal"].includes(agent.mode)) return tr("Local profile", "Локальний профіль");
+      return tr("Installed", "Встановлено");
+    }
     if (id === "mcp") return String(homeState.mcp_servers?.length || 0);
     if (id === "calendar" && ["urls", "paths", "cli"].some(k => $("set-cal-" + k).value.trim())) return t("tag_configured");
     return "";
@@ -2993,9 +3029,13 @@
       for (const s of services) {
         if (![title, s.id, s.name, s.sub, s.aliases].join(" ").toLowerCase().includes(filter)) continue;
         const status = connectionStatus(s);
-        if (onlyConnected && !s.link && !["external", "saved"].includes(connectionInfo.sources[s.id]) &&
+        const hasBundleLink = s.googleBundle && s.googleServices.some(g => g.link);
+        if (onlyConnected && !s.link && !hasBundleLink && !["external", "saved"].includes(connectionInfo.sources[s.id]) &&
             !(s.id === "chatgpt" && homeState?.chatgpt?.connected) &&
-            !(s.id === "calendar" && status) && !(s.command && connectionInfo.agents[s.id]?.installed && cliList().includes(s.id))) continue;
+            !(s.id === "calendar" && status) && !(s.command && connectionInfo.agents[s.id]?.installed &&
+              connectionInfo.agents[s.id].checked !== false &&
+              (connectionInfo.agents[s.id].checked || ["native", "key", "terminal"].includes(connectionInfo.agents[s.id].mode) ||
+               (connectionInfo.agents[s.id].mode !== "off" && cliList().includes(s.id))))) continue;
         group.append(el("button", { type: "button", class: "connection-row", "data-service": s.id,
           onclick: () => s.section ? setSettingsSection(s.section) : showService(s) },
           el("span", { class: "connection-mark", "aria-hidden": "true", text: s.command ? ">_" : s.id === "email" ? "@" : s.name[0] }),
@@ -3156,7 +3196,7 @@
   }
 
   function agentFields(box, service) {
-    const { id, command } = service, agent = connectionInfo.agents[id] || {};
+    const { id } = service, agent = connectionInfo.agents[id] || {};
     const allowed = el("input", { type: "checkbox", id: "agent-allowed" });
     allowed.checked = cliList().includes(id);
     allowed.disabled = !allowed.checked && id === "opencode" && !agent.full;
@@ -3166,19 +3206,225 @@
       $("set-cli-agents").value = names.join(", ");
       if (!allowed.checked && id === "opencode" && !agent.full) allowed.disabled = true;
     };
-    if (!agent.installed) box.append(note(tr("Install this CLI for the account running Anima first.", "Спершу встанови цей CLI для користувача, від якого працює Аніма.")));
-    box.append(note(tr("Run this command on Anima’s host and follow the sign-in instructions. The CLI keeps its own session.", "Виконай команду на комп’ютері Аніми та увійди за підказками. Сесію зберігає сам CLI.")),
-      el("div", { class: "row" }, el("code", { text: command }), action(tr("Copy", "Копіювати"), async e => {
-        try {
-          await copyText(command);
-          e.target.textContent = tr("Copied", "Скопійовано");
-        } catch (_) { showToast(tr("Select the command to copy it.", "Виділи команду, щоб скопіювати її.")); }
-      })));
-    if (id === "claude") box.append(note(tr("In Claude Code, type /login to sign in or switch accounts.", "У Claude Code введи /login для входу чи зміни акаунта.")));
-    if (id === "qwen") box.append(note(tr("Configure the key in ~/.qwen/settings.json.", "Вкажи ключ у ~/.qwen/settings.json.")));
+    const setup = el("div", { class: "agent-setup" });
+    const status = el("div", { class: "connection-result", role: "status", "aria-live": "polite" });
+    const browser = el("div", { class: "agent-prompt" });
+    const cancel = action(tr("Cancel", "Скасувати"), () => {
+      cancelling = true;
+      browser.replaceChildren();
+      cancel.disabled = true;
+      if (ticket) send("cancel", { ticket }).catch(() => {});
+    });
+    let disposed = false, ticket = "", busy = false, cancelling = false, promptUrl = "", timer;
+    let keyDraft = null;
+    const apiPath = "/api/connections/agents";
+    function send(operation, fields = {}) {
+      return api(apiPath, { method: "POST", headers: { "Content-Type": "application/json", "X-Anima-Setup": "1" },
+        body: JSON.stringify({ name: id, action: operation, ...fields }) });
+    }
+    function clear() {
+      for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
+      browser.replaceChildren();
+      promptUrl = "";
+    }
+    box.cleanup = () => {
+      disposed = true;
+      clearTimeout(timer);
+      clear();
+      if (ticket && busy) send("cancel", { ticket }).catch(() => {});
+    };
+    function message(reason) {
+      return ({
+        installed: tr("Installed. You can sign in now.", "Встановлено. Тепер можна увійти."),
+        verified: tr("Sign-in verified.", "Вхід перевірено."),
+        signed_out: tr("Sign in to continue.", "Увійди, щоб продовжити."),
+        host: tr("Using the host account.", "Використовується профіль компʼютера."),
+        off: tr("Disconnected from this home.", "Від’єднано від цього дому."),
+        cleanup_pending: tr("A previous profile remains on disk. Check permissions and retry removal.",
+          "Попередній профіль залишився на диску. Перевір права доступу й повтори видалення."),
+        cleaned: tr("Previous profile removed.", "Попередній профіль видалено."),
+        changed: tr("The account changed during sign-in. Kept the newer profile.",
+          "Під час входу обліковий запис змінився. Залишено новіший профіль."),
+        active_task: tr("Wait for this agent to finish its task.", "Дочекайся, поки агент завершить завдання."),
+        busy: tr("Setup is in progress. Try again shortly.", "Налаштування триває. Спробуй ще раз за мить."),
+        expired: tr("This sign-in expired. Start again.", "Час входу сплив. Почни ще раз."),
+        cancelled: tr("Cancelled.", "Скасовано."),
+        local_only: tr("Open Anima through localhost or a private SSH tunnel.", "Відкрий Аніму через localhost або приватний SSH-тунель."),
+        install_failed: tr("Installation failed. Check the network and platform, or install manually.", "Встановлення не вдалося. Перевір мережу та платформу або встанови вручну."),
+        npm: tr("Install Node.js and npm for the account running Anima.", "Встанови Node.js і npm для користувача, від якого працює Аніма."),
+        tools: tr("The Google installer needs bash and curl.", "Для встановлення від Google потрібні bash і curl."),
+        missing: tr("Install the CLI first.", "Спершу встанови CLI."),
+        vault: tr("Check access to Anima’s key storage.", "Перевір доступ до сховища ключів Аніми."),
+        manual: tr("This version needs interactive sign-in. Use the terminal option below.", "Ця версія потребує інтерактивного входу. Скористайся терміналом нижче."),
+        signin_failed: tr("Sign-in failed. Try again or use the terminal.", "Вхід не вдався. Спробуй знову або через термінал."),
+        invalid: tr("Check the provider, model and key or code.", "Перевір провайдера, модель і ключ або код."),
+      })[reason] || resultMessage(reason);
+    }
+    function secretField(label, submit) {
+      return el("input", { type: "password", autocomplete: "off", placeholder: label, "aria-label": label,
+        spellcheck: "false", onkeydown: e => {
+          if (e.key === "Enter") { e.preventDefault(); submit(); }
+        } });
+    }
+    function showPrompt(data) {
+      if (!data.url || promptUrl === data.url || cancelling) return;
+      promptUrl = data.url;
+      const link = el("a", { target: "_blank", href: promptUrl, rel: "noreferrer noopener",
+        text: tr("Continue with ", "Продовжити через ") + service.name + " ↗" });
+      status.textContent = tr("Finish signing in with the provider.", "Заверши вхід на сайті провайдера.");
+      browser.replaceChildren(link);
+      if (data.device) {
+        browser.append(note(tr("Enter this code on the page you opened. Do not share it.", "Введи цей код на відкритій сторінці. Нікому його не передавай.")),
+          el("div", { class: "row" }, el("code", { text: data.device }),
+            action(tr("Copy code", "Скопіювати код"), () => copyText(data.device).catch(() => {}))));
+      } else {
+        const submit = async () => {
+          if (!input.value.trim() || button.disabled) return;
+          button.disabled = true;
+          const code = input.value.trim();
+          input.value = "";
+          try {
+            const answer = await send("code", { ticket, code });
+            if (disposed || !busy || cancelling) return;
+            if (answer.result === "invalid") { button.disabled = false; status.textContent = message("invalid"); return; }
+            browser.replaceChildren();
+            status.textContent = tr("Checking…", "Перевіряю…");
+          } catch (_) { button.disabled = false; }
+        };
+        const input = secretField(tr("Authorization code", "Код авторизації"), submit);
+        const button = action(tr("Confirm", "Підтвердити"), submit);
+        browser.append(note(tr("If the provider gives you a code, paste it here.", "Якщо провайдер показав код, встав його сюди.")), input, button);
+      }
+    }
+    async function request(operation, fields = {}) {
+      if (busy && operation !== "poll") return;
+      if (operation !== "poll") {
+        busy = true;
+        cancelling = false;
+        for (const control of setup.querySelectorAll("button, input, select")) control.disabled = true;
+        cancel.hidden = !["install", "repair", "login"].includes(operation);
+        cancel.disabled = false;
+        status.classList.remove("ok");
+        status.textContent = ["install", "repair"].includes(operation) ? tr("Installing…", "Встановлюю…") :
+          operation === "login" ? tr("Connecting…", "Підключаю…") : tr("Checking…", "Перевіряю…");
+      }
+      let data;
+      try { data = await send(operation, fields); }
+      catch (err) {
+        if (ticket) send("cancel", { ticket }).catch(() => {});
+        data = { result: err.status === 403 ? "local_only" : "unavailable" };
+      }
+      if (disposed) {
+        if (data.ticket) send("cancel", { ticket: data.ticket }).catch(() => {});
+        return;
+      }
+      if (data.ticket) {
+        if (!ticket && cancelling) send("cancel", { ticket: data.ticket }).catch(() => {});
+        ticket = data.ticket;
+        showPrompt(data);
+        timer = setTimeout(() => request("poll", { ticket }), 800);
+        return;
+      }
+      clear();
+      ticket = "";
+      busy = false;
+      cancel.hidden = true;
+      if (data.agent) Object.assign(agent, data.agent);
+      if (["verified", "off", "host"].includes(data.result)) keyDraft = null;
+      if (data.result === "verified") agent.checked = true;
+      else if (["off", "host"].includes(data.result)) delete agent.checked;
+      else if (["signed_out", "rejected"].includes(data.result) && !keyDraft) agent.checked = false;
+      connectionInfo.agents[id] = agent;
+      $("service-status").textContent = connectionStatus(service);
+      status.textContent = message(data.result || "unavailable");
+      status.classList.toggle("ok", ["installed", "verified"].includes(data.result));
+      render();
+      if (data.result === "manual") {
+        const terminal = setup.querySelector("details");
+        if (terminal) terminal.open = true;
+      }
+    }
+    function render() {
+      setup.replaceChildren();
+      if (agent.supported === false) {
+        setup.append(note(agent.mode === "error" ? message("vault") : tr("This platform is unsupported.", "Ця платформа не підтримується.")));
+        return;
+      }
+      if (agent.cleanup) setup.append(note(message("cleanup_pending")),
+        action(tr("Retry removal", "Повторити видалення"), () => request("cleanup")));
+      const managed = ["native", "key", "terminal"].includes(agent.mode);
+      const disconnect = action(tr("Disconnect", "Від’єднати"), () => {
+        if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");
+      });
+      const install = action(agent.private ? tr("Reinstall CLI", "Перевстановити CLI") :
+        tr("Install for Anima", "Встановити для Аніми"), () => {
+        if (confirm(tr("Install and run this CLI for this home from ", "Встановити й запустити CLI для цього дому з ") +
+          agent.package + "?")) request(agent.private ? "repair" : "install");
+      }, agent.installed ? "ghost" : "primary");
+      if (!agent.installed) {
+        setup.append(note(tr("Install the CLI in this home’s private directory.", "Встанови CLI в окремий каталог цього дому.")),
+          install, action(tr("Check again", "Перевірити ще раз"), () => request("check")));
+        if (managed) setup.append(disconnect);
+        return;
+      }
+      setup.append(note(agent.private ? tr("CLI installed for this home", "CLI встановлено для цього дому") :
+        tr("CLI installed on the host", "CLI встановлено на комп’ютері Аніми")));
+      if (id === "qwen" || id === "opencode") {
+        const options = id === "qwen" ? [["dashscope", "Alibaba Cloud · International"], ["openai", "OpenAI"]] :
+          [["openai", "OpenAI"], ["anthropic", "Anthropic"], ["opencode-go", "OpenCode Go"]];
+        const provider = el("select", { "aria-label": tr("Provider", "Провайдер") },
+          ...options.map(([value, text]) => el("option", { value, text })));
+        if (keyDraft || agent.provider) provider.value = keyDraft?.provider || agent.provider;
+        const model = el("input", { type: "text", "aria-label": tr("Model ID", "ID моделі"), autocomplete: "off" });
+        function defaults() {
+          model.value = provider.value === agent.provider ? agent.model :
+            ({ dashscope: "qwen3-coder-plus", openai: "gpt-4.1", anthropic: "claude-sonnet-4-6", "opencode-go": "" })[provider.value];
+        }
+        defaults();
+        if (keyDraft) model.value = keyDraft.model;
+        const connect = () => {
+          if (busy) return;
+          if (!key.value.trim() || !model.value.trim()) { status.textContent = message("invalid"); return; }
+          keyDraft = { provider: provider.value, model: model.value.trim() };
+          const fields = { key: key.value.trim(), ...keyDraft };
+          key.value = "";
+          request("login", fields);
+        };
+        const key = secretField(tr("API key", "API-ключ"), connect);
+        provider.onchange = () => { defaults(); key.value = ""; };
+        model.placeholder = tr("Enter the model ID", "Введи ID моделі");
+        model.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); key.focus(); } };
+        setup.append(provider, el("label", {}, tr("Model ID", "ID моделі"), model), key,
+          note(tr("Checks the provider key, then saves it encrypted. Model access depends on your plan.",
+            "Спочатку перевірю ключ провайдера, потім збережу його зашифрованим. Доступ до моделі залежить від тарифу.")),
+          action(managed ? tr("Replace key", "Замінити ключ") : tr("Connect", "Підключити"), connect, "primary"));
+      } else {
+        setup.append(action(managed ? tr("Switch account", "Змінити акаунт") : tr("Sign in", "Увійти"), () => request("login"), "primary"));
+      }
+      const row = el("div", { class: "row" });
+      if (agent.mode !== "off" && (agent.mode === "key" || !["qwen", "opencode"].includes(id)))
+        row.append(action(tr("Check sign-in", "Перевірити вхід"), () => request("check")));
+      if (managed) row.append(disconnect);
+      if (agent.mode === "off") row.append(action(tr("Use host profile", "Використати профіль комп’ютера"), () => request("host")));
+      setup.append(row);
+      const advanced = el("details", { class: "connection-advanced" },
+        el("summary", { text: tr("Terminal and installation", "Термінал і встановлення") }));
+      const command = "anima cli-agents login " + id;
+      advanced.append(note(tr("Run as the user of this home. Specify --home before cli-agents for a custom home.",
+        "Виконай від користувача цього дому. Для іншої папки додай --home перед cli-agents.")),
+        el("div", { class: "row" }, el("code", { text: command }),
+        action(tr("Copy", "Копіювати"), () => copyText(command).catch(() => {}))));
+      advanced.append(install);
+      setup.append(advanced);
+    }
+    cancel.hidden = true;
+    box.append(setup, status, browser, cancel, note(tr("Sign-in applies now. Save settings to change delegation.",
+      "Вхід діє одразу. Щоб змінити дозвіл на делегування, збережи налаштування.")));
+    render();
     if (agent.full || id === "opencode") box.append(note(agent.full ?
       tr("This agent has full access on this host.", "Цей агент має повний доступ на цьому комп’ютері.") :
-      tr("OpenCode requires a separate full-access grant through the CLI.", "Для OpenCode потрібен окремий дозвіл на повний доступ через CLI.")));
+      tr("OpenCode needs a separate grant on the host: anima cli-agents allow opencode --full-access",
+        "Для OpenCode потрібен окремий дозвіл на комп’ютері Аніми — anima cli-agents allow opencode --full-access")));
     box.append(el("label", { class: "row" }, allowed, tr("Allow background tasks", "Дозволити фонові завдання")));
     if (!$("set-server-mode").checked) box.append(note(tr("Background tasks need Server Mode.", "Для фонових завдань потрібен серверний режим.")),
       action(tr("General settings", "Загальні налаштування"), () => setSettingsSection("general")));
@@ -3277,6 +3523,7 @@
       registration: tr("Automatic sign-in unavailable. Check the service’s MCP instructions or use a token by URL.",
         "Автоматичний вхід недоступний. Перевір інструкцію сервісу або додай його за адресою з токеном."),
       google: tr("Choose the Google web client JSON with this redirect address.", "Вибери JSON вебклієнта Google із цією адресою повернення."),
+      services: tr("Select at least one Google service.", "Вибери хоча б один сервіс Google."),
       key: tr("Enter a valid key without spaces.", "Введи чинний ключ без пробілів."),
       header: tr("Use a key header such as X-API-Key.", "Вкажи заголовок ключа, наприклад X-API-Key."),
       expired: tr("Sign-in expired. Start again.", "Час входу вичерпано. Почни ще раз."),
@@ -3301,7 +3548,294 @@
     } catch (_) { /* The next visit loads the authoritative list. */ }
   }
 
+  function googleWorkspaceFields(box, bundle) {
+    box.cleanup?.();
+    box.replaceChildren();
+    box.classList.add("catalog-detail");
+    const advanced = () => setSettingsSection("mcp");
+    const currentServices = () => {
+      const linked = connectionInfo?.connected || [];
+      return (connectionInfo?.catalog || []).filter(s => s.auth === "google"
+        && !linked.some(entry => entry.url === s.url && entry.service !== s.id)).map(s => ({
+        ...s, catalog: true, noKey: true,
+        link: linked.find(entry => entry.service === s.id && entry.url === s.url),
+        sub: authLabel("google"),
+      }));
+    };
+    const services = currentServices();
+    const connected = services.filter(s => s.link);
+    const available = services.filter(s => !s.link);
+    const statusEl = $("service-status");
+    if (statusEl) statusEl.textContent = connectionStatus({ ...bundle, googleServices: services });
+
+    const result = el("div", { class: "connection-result", role: "status" });
+
+    if (connected.length) {
+      const listWrap = el("div", { class: "google-connected-list" });
+      for (const item of connected) {
+        const row = homeState.mcp_servers?.find(s => s.id === item.link.id);
+        const residents = row?.allowed_beings?.map(rid => homeState.beings.find(b => b.id === rid)?.name || rid) || [];
+        const meta = row ? (residents.join(", ") || tr("All residents", "Усі мешканці")) + " · "
+          + t("mcp_tools").replace("#", row.tools_cache?.length || 0) : item.url;
+        const itemResult = el("div", { class: "connection-result", role: "status" });
+        const sharedWith = item.link.grant_owner ? connected.filter(other =>
+          other !== item && other.link.grant_owner === item.link.grant_owner).map(other => other.name) : [];
+        const groupWarning = () => note(tr(
+          "This changes the shared sign-in. Sign in again to keep using ",
+          "Спільний вхід зміниться. Щоб далі користуватися цими сервісами, увійди в них знову — "
+        ) + sharedWith.join(", ") + ".");
+        const reauth = action(tr("Sign in again", "Увійти знову"), () => {
+          box.cleanup?.();
+          box.replaceChildren();
+          const backToBundle = action(tr("‹ Google Workspace", "‹ Google Workspace"), () => googleWorkspaceFields(box, bundle));
+          const subBox = el("div", { class: "catalog-form" });
+          box.append(backToBundle, el("strong", { text: item.name }));
+          if (sharedWith.length) box.append(groupWarning());
+          box.append(subBox);
+          catalogFields(subBox, { ...item, target: item.link, link: null, sub: authLabel("google") });
+          box.cleanup = () => subBox.cleanup?.();
+          $("connections-pane").scrollTop = 0;
+        });
+        const remove = action(tr("Disconnect", "Від’єднати"), () => {
+          remove.hidden = true;
+          const confirmBtn = action(tr("Confirm disconnect", "Підтвердити від’єднання"), async () => {
+            confirmBtn.disabled = true;
+            try {
+              await api("/api/mcp/" + item.link.id + "/delete", { method: "POST", body: "{}" });
+              await Promise.all([loadState().catch(() => {}), refreshCatalog()]);
+              if (box.isConnected) googleWorkspaceFields(box, bundle);
+            } catch (error) {
+              if (error.status === 404 && box.isConnected) {
+                await Promise.all([loadState().catch(() => {}), refreshCatalog()]);
+                if (box.isConnected) googleWorkspaceFields(box, bundle);
+                return;
+              }
+              remove.hidden = false;
+              itemResult.replaceChildren(note(t("no_connection")));
+            }
+          }, "danger");
+          itemResult.replaceChildren(note(tr("Remove local access now? To revoke the grant, also remove Anima in Google.",
+            "Видалити локальний доступ зараз? Щоб відкликати дозвіл, також видали Аніму в налаштуваннях Google.")),
+            ...(sharedWith.length ? [groupWarning()] : []),
+            el("div", { class: "row" }, confirmBtn, action(tr("Cancel", "Скасувати"), () => {
+              itemResult.replaceChildren(); remove.hidden = false;
+            })));
+        }, "danger");
+        listWrap.append(el("div", { class: "google-connected-row", "data-google-connected": item.id },
+          el("div", { class: "section-row" },
+            el("div", { class: "google-connected-info" },
+              el("strong", { text: item.name }),
+              el("span", { class: "muted", text: meta })),
+            el("span", { class: "connection-status", text: connectionStatus(item) })),
+          el("div", { class: "row" }, reauth, action(tr("Manage tools", "Інструменти"), advanced), remove),
+          itemResult));
+      }
+      box.append(el("div", { class: "field-label", text: tr("Connected Google services", "Підключені сервіси Google") }), listWrap);
+    }
+
+    if (!available.length) {
+      box.append(note(tr("All Google Workspace services are connected.", "Усі сервіси Google Workspace вже підключено.")),
+        el("div", { class: "row" }, action(tr("Manage tools", "Керувати інструментами"), advanced)));
+      box.cleanup = () => {};
+      return;
+    }
+
+    const form = el("div", { class: "catalog-form" });
+    const field = (label, node) => el("label", { class: "catalog-field" }, el("span", { class: "field-label", text: label }), node);
+    const input = (name, type = "text") => el("input", { id: "catalog-" + name, type, autocomplete: "off", spellcheck: "false" });
+    const checkboxes = [];
+    const picker = el("div", { class: "google-picker", id: "google-picker" });
+    for (const item of available) {
+      const cb = el("input", { type: "checkbox", value: item.id, "data-google-service": item.id });
+      checkboxes.push(cb);
+      picker.append(el("label", { class: "google-option" },
+        cb,
+        el("span", { class: "google-option-copy" },
+          el("strong", { text: item.name }),
+          el("span", { class: "muted", text: tr("Read only", "Лише читання") }))));
+    }
+    const toggleAll = action(tr("Select all", "Обрати всі"), () => {
+      const next = checkboxes.some(cb => !cb.checked);
+      for (const cb of checkboxes) cb.checked = next;
+      syncSelection();
+    });
+    toggleAll.id = "google-select-all";
+    form.append(
+      el("div", { class: "section-row" },
+        el("span", { class: "field-label", text: connected.length ?
+          tr("Add more Google services in one sign-in", "Додати ще сервіси Google одним входом") :
+          tr("Choose Google services to connect in one sign-in", "Обери сервіси Google для підключення одним входом") }),
+        toggleAll),
+      picker,
+      note(tr("Selected services share one read-only sign-in. Connect them individually if you want to manage their access separately.",
+        "Вибрані сервіси матимуть спільний вхід лише для читання. Для незалежного керування доступом підключай їх по одному.")));
+
+    const resident = el("select", { id: "catalog-resident" });
+    for (const b of homeState.beings) resident.append(el("option", { value: b.id, text: b.name }));
+    resident.value = activeBeingId;
+    form.append(field(tr("Who can use these tools", "Кому надати інструменти"), resident),
+      note(tr("The selected resident can use the tools within your granted permissions.",
+        "Вибраний мешканець зможе самостійно користуватися інструментами в межах наданих дозволів.")));
+
+    const file = input("google", "file");
+    file.accept = ".json,application/json";
+    const redirect = location.origin + "/connect/return/google";
+    const anotherGoogle = connected.length > 0;
+    const copy = action(tr("Copy address", "Скопіювати адресу"), async () => {
+      try { await copyText(redirect); copy.textContent = tr("Copied", "Скопійовано"); }
+      catch (_) { result.textContent = tr("Select and copy the address above.", "Виділи й скопіюй адресу вище."); }
+    });
+    const setup = el("details", { class: "connection-advanced" },
+      el("summary", { text: anotherGoogle ? tr("Use another Google client", "Використати інший клієнт Google") :
+        tr("Set up Google once", "Одноразове налаштування Google") }),
+      note(tr("1. Enable the APIs. Create a web client for an AI agent.", "1. Увімкни API та створи вебклієнт для ШІ-агента.")),
+      linkOut("https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true", tr("Open Google Cloud", "Відкрити Google Cloud")),
+      note(tr("2. Add this authorized redirect URI.", "2. Додай цю дозволену адресу переспрямування.")),
+      el("code", { class: "catalog-address", text: redirect }), copy,
+      field(tr("3. Choose the downloaded client JSON", "3. Вибери завантажений JSON клієнта"), file));
+    setup.open = !anotherGoogle;
+    if (anotherGoogle) form.append(note(tr("Use the existing Google app and grant access to the selected services.",
+      "Використаємо наявний застосунок Google. Надай доступ до обраних сервісів.")));
+    form.append(setup);
+
+    const connect = action("", start, "primary");
+    connect.id = "catalog-connect";
+    const footer = el("div", { class: "settings-footer", id: "catalog-footer" },
+      note(tr("Connecting takes effect immediately.", "Підключення діє одразу.")), connect);
+    function selectedIds() { return checkboxes.filter(cb => cb.checked).map(cb => cb.value); }
+    function syncSelection() {
+      const count = selectedIds().length;
+      const allChecked = checkboxes.length > 0 && count === checkboxes.length;
+      toggleAll.textContent = allChecked ? tr("Clear", "Очистити") : tr("Select all", "Обрати всі");
+      connect.textContent = count ?
+        tr("Connect selected", "Підключити вибрані") + ` (${count})` :
+        tr("Connect selected", "Підключити вибрані");
+      if (count) result.replaceChildren();
+    }
+    picker.addEventListener("change", syncSelection);
+    syncSelection();
+
+    $("catalog-footer")?.remove();
+    $("settings-form").append(footer);
+    box.append(form, result);
+
+    let timer, ticket, popup, retries = 0;
+    const recovery = note("");
+    const cancel = () => {
+      clearTimeout(timer);
+      if (ticket) catalogPost("cancel", { ticket }).catch(() => {});
+      ticket = null;
+      popup?.close();
+      popup = null;
+    };
+    box.cleanup = () => { footer.remove(); cancel(); file.value = ""; };
+    function fail(error) {
+      cancel();
+      form.hidden = footer.hidden = false;
+      connect.disabled = false;
+      result.classList.remove("ok");
+      result.textContent = catalogError(error.message);
+      result.scrollIntoView({ block: "nearest" });
+    }
+    function labelFor(svcId) {
+      return services.find(s => s.id === svcId)?.name || svcId;
+    }
+    function done(reply) {
+      ticket = null;
+      popup?.close();
+      popup = null;
+      if (reply.retry) {
+        for (const cb of checkboxes) cb.checked = reply.retry.includes(cb.value);
+        syncSelection();
+        form.hidden = footer.hidden = false;
+        connect.disabled = false;
+        result.textContent = tr("Could not verify ", "Не вдалося перевірити ") + reply.failed.map(labelFor).join(", ")
+          + tr(". Nothing saved. Sign in again for the remaining selection.",
+            ". Нічого не збережено. Увійди знову для решти вибраних сервісів.");
+        result.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      file.value = "";
+      loadState().catch(() => {});
+      if (!box.isConnected) { refreshCatalog(); return; }
+      Object.assign(connectionInfo, reply);
+      form.remove();
+      footer.remove();
+      const updated = currentServices();
+      if (statusEl) statusEl.textContent = connectionStatus({ ...bundle, googleServices: updated });
+      const installedNames = (reply.installed || []).map(row => labelFor(row.service));
+      const summaryText = (installedNames.length ?
+        tr("Connected: ", "Підключено: ") + installedNames.join(", ") :
+        tr("Connected", "Підключено")) + " · " + t("mcp_tools").replace("#", reply.count);
+      const children = [el("strong", { text: summaryText })];
+      children.push(el("div", { class: "row" },
+        action(tr("Manage tools", "Керувати інструментами"), advanced),
+        action(tr("Google Workspace", "Сервіси Google"), () => googleWorkspaceFields(box, bundle))));
+      result.classList.add("ok");
+      result.replaceChildren(...children);
+    }
+    async function poll() {
+      const current = ticket;
+      try {
+        const reply = await catalogPost("finish", { ticket, resume: true });
+        if (ticket !== current) { if (!reply.pending) refreshCatalog(); return; }
+        retries = 0;
+        recovery.textContent = "";
+        if (reply.pending) timer = setTimeout(poll, 1400);
+        else done(reply);
+      } catch (e) {
+        if (ticket !== current) return;
+        if (e.status && e.status < 500 && ![408, 429].includes(e.status)) { fail(e); return; }
+        recovery.textContent = tr("Connection interrupted. Retrying…", "Зв’язок перервався. Повторюю спробу…");
+        timer = setTimeout(poll, Math.min(12000, 1200 * 2 ** Math.min(retries++, 4)));
+      }
+    }
+    async function start() {
+      const picked = selectedIds();
+      if (!picked.length) { fail(Error("services")); return; }
+      const data = { service: "google-workspace", services: picked, being: resident.value };
+      connect.disabled = true;
+      form.hidden = footer.hidden = true;
+      result.classList.remove("ok");
+      result.textContent = tr("Preparing sign-in…", "Готую вхід…");
+      try {
+        if (!window.isSecureContext) throw Error("origin");
+        if (!anotherGoogle && !file.files.length) throw Error("google");
+        popup = window.open("about:blank", "_blank");
+        if (popup) popup.opener = null;
+        if (file.files.length) {
+          try {
+            const json = file.files[0];
+            if (json.size > 65536) throw Error();
+            const { client_id, client_secret, redirect_uris } = JSON.parse(await json.text()).web;
+            if (!client_id || !client_secret || !redirect_uris.includes(redirect)) throw Error();
+            Object.assign(data, { client_id, client_secret });
+          } catch (_) { throw Error("google"); }
+        }
+        if (!box.isConnected) return;
+        const reply = await catalogPost("connect", data);
+        if (!reply.ticket) { done(reply); return; }
+        ticket = reply.ticket;
+        retries = 0;
+        recovery.textContent = "";
+        if (!box.isConnected) { cancel(); return; }
+        if (!window.isSecureContext) throw Error("origin");
+        const signInURL = new URL(reply.authorize);
+        if (signInURL.protocol !== "https:") throw Error("registration");
+        if (popup && !popup.closed) popup.location.replace(signInURL.href);
+        result.replaceChildren(note(popup && !popup.closed ?
+          tr("Confirm access in Google, then return here.", "Підтвердь доступ у Google й повернись сюди.") :
+          tr("Sign in using the link below, then return here.", "Увійди за посиланням нижче й повернись сюди.")),
+          linkOut(signInURL.href, tr("Open sign-in", "Відкрити вхід")), recovery, action(tr("Cancel", "Скасувати"), () => {
+            cancel(); form.hidden = footer.hidden = false; connect.disabled = false; result.replaceChildren();
+          }));
+        timer = setTimeout(poll, 1000);
+      } catch (e) { fail(e); }
+    }
+  }
+
   function catalogFields(box, service) {
+    if (service.googleBundle) { googleWorkspaceFields(box, service); return; }
     const { id, link, target } = service;
     box.classList.add("catalog-detail");
     const advanced = () => setSettingsSection("mcp");

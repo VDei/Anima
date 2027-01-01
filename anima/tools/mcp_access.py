@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 from .. import credentials
 from ..store import Store
+from . import google_mcp
 from .web import _is_public_url, _NoRedirectHandler, _read_bounded, contains_likely_secret, deadline_handlers
 
 
@@ -117,13 +118,36 @@ def _unlock(srv: dict, sealed: bytes) -> dict:
     return data["access"]
 
 
-def save(store: Store, srv: dict, service: str, access: dict) -> None:
+def save(store: Store, srv: dict, service: str, access: dict, *, grant_owner: int | None = None) -> None:
     method = ("oauth" if "client" in access else "key" if "header" in access else "bearer" if access else "public")
+    shared = None
+    if grant_owner is not None:
+        # Bind every member to its own destination. Only the first server holds the shared tokens.
+        if not service.startswith("google-") or access["client"]["token_endpoint"] != "https://oauth2.googleapis.com/token":
+            raise ValueError("Invalid group")
+        if grant_owner == srv["id"]:
+            shared = _seal(srv, access)
+        registration = {k: access["client"][k] for k in ("client_id", "client_secret", "token_endpoint")}
+        access = {"client": registration, "grant_owner": grant_owner}
     sealed = _seal(srv, access) if access else None
     with store.tx() as c:
-        c.execute("INSERT INTO mcp_access(server_id, service, sealed, method) VALUES(?,?,?,?) "
+        c.execute("INSERT INTO mcp_access(server_id, service, sealed, method, grant_owner, shared_grant) VALUES(?,?,?,?,?,?) "
                   "ON CONFLICT(server_id) DO UPDATE SET service=excluded.service, sealed=excluded.sealed, "
-                  "method=excluded.method, revision=revision+1, needs_login=0", (srv["id"], service, sealed, method))
+                  "method=excluded.method, revision=revision+1, needs_login=0, grant_owner=NULL, shared_grant=NULL",
+                  (srv["id"], service, sealed, method, grant_owner, shared))
+
+
+def release_group(store: Store, sid: int) -> list[int]:
+    """On removal or replacement, keep the app registration but retire the whole grant."""
+    with store.tx() as c:
+        row = c.execute("SELECT grant_owner FROM mcp_access WHERE server_id=?", (sid,)).fetchone()
+        if not row or row["grant_owner"] is None:
+            return []
+        members = [r[0] for r in c.execute("SELECT server_id FROM mcp_access WHERE grant_owner=?", (row[0],))]
+        c.execute("UPDATE mcp_access SET needs_login=1, revision=revision+1, grant_owner=NULL, shared_grant=NULL "
+                  "WHERE grant_owner=? AND server_id!=?", (row[0], sid))
+        # The caller overwrites or deletes sid within the same transaction.
+        return members
 
 
 def require_login(store: Store, srv: dict) -> bool:
@@ -145,7 +169,7 @@ def previous_options(store: Store, srv: dict) -> dict:
 
 
 def google_client(store: Store, preferred: int | None = None) -> dict | None:
-    """Reuse only an app's client registration. Each service needs its own grant."""
+    """Reuse only the app registration for a new consent request."""
     rows = store.query("SELECT s.id, s.url, a.sealed FROM mcp_access a JOIN mcp_servers s ON a.server_id=s.id "
                        "WHERE a.service LIKE 'google-%' AND (? IS NULL OR s.id=?) ORDER BY s.id DESC",
                        (preferred, preferred))
@@ -159,40 +183,75 @@ def google_client(store: Store, preferred: int | None = None) -> dict | None:
     return None
 
 
-def _load(store: Store, srv: dict) -> dict:
-    row = store.query_one("SELECT sealed, revision, generation, service, method FROM mcp_access WHERE server_id=?", (srv["id"],))
+def _read_access(store: Store, srv: dict) -> tuple[dict, dict, dict]:
+    row = store.query_one(
+        "SELECT a.sealed, a.revision, a.generation, a.service, a.method, a.grant_owner, "
+        "g.shared_grant, s.url AS owner_url FROM mcp_access a "
+        "LEFT JOIN mcp_access g ON g.server_id=a.grant_owner AND g.grant_owner=g.server_id "
+        "LEFT JOIN mcp_servers s ON s.id=g.server_id WHERE a.server_id=?", (srv["id"],))
     if srv.get("access_revision") != (row["revision"] if row else None):
         raise ValueError("Connection changed.")
     if not row or not row["sealed"]:
-        return {}
+        return {}, {}, srv
     srv["access_generation"] = row["generation"]
     if not row["method"] and (row["service"].startswith("google-") or row["service"] in ("linear", "neon")):
         raise GrantError("Sign in again to verify permissions.")
     access = _unlock(srv, row["sealed"])
+    if row["grant_owner"] != access.get("grant_owner"):
+        raise GrantError("Sign in again with the remaining services.")
+    if row["grant_owner"] is None:
+        return access, row, srv
+    owner = {"id": row["grant_owner"], "url": row["owner_url"]}
+    if not row["shared_grant"]:
+        raise GrantError("Sign in again.")
+    return _unlock(owner, row["shared_grant"]), row, owner
+
+
+def _renew(access: dict) -> dict:
+    if not access.get("refresh"):
+        raise GrantError("Sign in again.")
+    try:
+        return exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code in (400, 401, 403):
+            raise GrantError("Sign in again.") from None
+        raise
+
+
+def _load(store: Store, srv: dict) -> dict:
+    access, row, owner = _read_access(store, srv)
     if not access.get("expires") or access["expires"] > time.time() + 45:
         return access
-    # Re-read after waiting. Providers may rotate refresh tokens on every exchange.
-    with _refresh_lock(store, srv["id"]):
-        row = store.query_one("SELECT sealed, generation FROM mcp_access WHERE server_id=? AND revision=?",
-                              (srv["id"], srv["access_revision"]))
-        if not row:
-            raise ValueError("Disconnected.")
-        srv["access_generation"] = row["generation"]
-        access = _unlock(srv, row["sealed"])
+    # Re-read after waiting. All members serialize rotation on the same connection.
+    with _refresh_lock(store, owner["id"]):
+        access, row, owner = _read_access(store, srv)
         if access.get("expires") and access["expires"] <= time.time() + 45:
-            if not access.get("refresh"):
-                raise GrantError("Sign in again.")
             try:
-                access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
-            except urllib.error.HTTPError as error:
-                error.close()
-                if error.code in (400, 401, 403):
-                    raise GrantError("Sign in again.") from None
+                access = _renew(access)
+            except GrantError:
+                # A failed renewal affects every member. A service-specific 401 only affects that service.
+                if row["grant_owner"] is not None:
+                    with store.tx() as c:
+                        current = c.execute("SELECT 1 FROM mcp_access WHERE server_id=? AND grant_owner=? "
+                                            "AND revision=? AND generation=?", (srv["id"], owner["id"],
+                                            row["revision"], row["generation"])).fetchone()
+                        if current:
+                            members = c.execute("SELECT server_id FROM mcp_access WHERE grant_owner=?", (owner["id"],)).fetchall()
+                            for member in members:
+                                google_mcp.clear(store, member["server_id"])
+                            c.execute("UPDATE mcp_access SET needs_login=1, revision=revision+1, "
+                                      "grant_owner=NULL, shared_grant=NULL WHERE grant_owner=?", (owner["id"],))
                 raise
-            sealed = _seal(srv, access)
+            sealed = _seal(owner, access)
             with store.tx() as c:
-                if not c.execute("UPDATE mcp_access SET sealed=?,generation=generation+1 WHERE server_id=? AND sealed=?",
-                                 (sealed, srv["id"], row["sealed"])).rowcount:
+                if row["grant_owner"] is not None:
+                    if not c.execute("UPDATE mcp_access SET shared_grant=? WHERE server_id=? AND shared_grant=?",
+                                     (sealed, owner["id"], row["shared_grant"])).rowcount:
+                        raise ValueError("Connection changed.")
+                    c.execute("UPDATE mcp_access SET generation=generation+1 WHERE grant_owner=?", (owner["id"],))
+                elif not c.execute("UPDATE mcp_access SET sealed=?,generation=generation+1 WHERE server_id=? AND sealed=?",
+                                   (sealed, srv["id"], row["sealed"])).rowcount:
                     raise ValueError("Connection changed.")
             srv["access_generation"] += 1
         return access

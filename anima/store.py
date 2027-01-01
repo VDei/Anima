@@ -121,8 +121,8 @@ CREATE TABLE IF NOT EXISTS memories (
     access_count INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     superseded_by INTEGER REFERENCES memories(id),
-    source TEXT NOT NULL DEFAULT '',             -- optional origin e.g. 'social:fjord-club'
-    speaker TEXT NOT NULL DEFAULT '',            -- optional speaker name e.g. 'Holo'
+    source TEXT NOT NULL DEFAULT '',             -- optional origin e.g. 'social:community'
+    speaker TEXT NOT NULL DEFAULT '',            -- optional speaker name
     authority TEXT NOT NULL DEFAULT 'self'       -- self | creator | guest | peer | external
 );
 CREATE INDEX IF NOT EXISTS idx_memories_being ON memories(being_id, archived, id DESC);
@@ -566,7 +566,9 @@ CREATE TABLE IF NOT EXISTS mcp_access (
     revision INTEGER NOT NULL DEFAULT 1,
     method TEXT NOT NULL DEFAULT '',
     needs_login INTEGER NOT NULL DEFAULT 0,
-    generation INTEGER NOT NULL DEFAULT 0
+    generation INTEGER NOT NULL DEFAULT 0,
+    grant_owner INTEGER,
+    shared_grant BLOB
 );
 
 CREATE TABLE IF NOT EXISTS mcp_confirmations (
@@ -770,7 +772,8 @@ class Store:
                                   "FROM pending_approvals p WHERE p.id=mcp_confirmations.approval_id),0)")
             access_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_access)")}
             for column, definition in (("revision", "INTEGER NOT NULL DEFAULT 1"), ("method", "TEXT NOT NULL DEFAULT ''"),
-                                       ("needs_login", "INTEGER NOT NULL DEFAULT 0"), ("generation", "INTEGER NOT NULL DEFAULT 0")):
+                                       ("needs_login", "INTEGER NOT NULL DEFAULT 0"), ("generation", "INTEGER NOT NULL DEFAULT 0"),
+                                       ("grant_owner", "INTEGER"), ("shared_grant", "BLOB")):
                 if column not in access_cols:
                     self.conn.execute(f"ALTER TABLE mcp_access ADD COLUMN {column} {definition}")
             if "method" not in access_cols:
