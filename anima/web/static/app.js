@@ -2911,7 +2911,7 @@
   function connectionGroups() {
     const api = tr("API key", "API-ключ"), token = tr("Access token", "Токен доступу");
     const local = tr("Server URL and optional key", "Адреса сервера й необов’язковий ключ");
-    const login = tr("Sign in on the host", "Вхід на комп’ютері Аніми");
+    const login = tr("Install and sign in", "Встановлення та вхід");
     const tts = (id, name) => ({ id, name, sub: tr("Voice synthesis", "Озвучення тексту"), url: "https://console.cloud.google.com/apis/credentials" });
     return [
       [tr("Mail & messages", "Пошта й повідомлення"), [
@@ -2973,8 +2973,15 @@
     if (connectionInfo.sources[id] === "saved") return tr("Saved", "Збережено");
     if (connectionInfo.sources[id] === "external") return tr("External", "Задано окремо");
     if (id === "chatgpt" && homeState?.chatgpt?.connected) return tr("Signed in", "Вхід виконано");
-    if (id === "opencode" && !connectionInfo.agents[id]?.full) return tr("Full access required", "Потрібен повний доступ");
-    if (service.command) return connectionInfo.agents[id]?.installed ? tr("Installed", "Встановлено") : tr("Not found", "Не знайдено");
+    if (service.command) {
+      const agent = connectionInfo.agents[id] || {};
+      if (!agent.installed) return tr("Not installed", "Не встановлено");
+      if (agent.mode === "off" || agent.checked === false) return tr("Sign in", "Увійти");
+      if (agent.checked || agent.mode === "native") return tr("Signed in", "Вхід виконано");
+      if (agent.mode === "key") return tr("Key saved", "Ключ збережено");
+      if (agent.mode === "terminal") return tr("Local profile", "Локальний профіль");
+      return tr("Installed", "Встановлено");
+    }
     if (id === "mcp") return String(homeState.mcp_servers?.length || 0);
     if (id === "calendar" && ["urls", "paths", "cli"].some(k => $("set-cal-" + k).value.trim())) return t("tag_configured");
     return "";
@@ -2995,7 +3002,9 @@
         const status = connectionStatus(s);
         if (onlyConnected && !s.link && !["external", "saved"].includes(connectionInfo.sources[s.id]) &&
             !(s.id === "chatgpt" && homeState?.chatgpt?.connected) &&
-            !(s.id === "calendar" && status) && !(s.command && connectionInfo.agents[s.id]?.installed && cliList().includes(s.id))) continue;
+            !(s.id === "calendar" && status) && !(s.command && connectionInfo.agents[s.id]?.installed &&
+              (connectionInfo.agents[s.id].checked || ["native", "key", "terminal"].includes(connectionInfo.agents[s.id].mode) ||
+               (connectionInfo.agents[s.id].mode !== "off" && cliList().includes(s.id))))) continue;
         group.append(el("button", { type: "button", class: "connection-row", "data-service": s.id,
           onclick: () => s.section ? setSettingsSection(s.section) : showService(s) },
           el("span", { class: "connection-mark", "aria-hidden": "true", text: s.command ? ">_" : s.id === "email" ? "@" : s.name[0] }),
@@ -3156,7 +3165,7 @@
   }
 
   function agentFields(box, service) {
-    const { id, command } = service, agent = connectionInfo.agents[id] || {};
+    const { id } = service, agent = connectionInfo.agents[id] || {};
     const allowed = el("input", { type: "checkbox", id: "agent-allowed" });
     allowed.checked = cliList().includes(id);
     allowed.disabled = !allowed.checked && id === "opencode" && !agent.full;
@@ -3166,19 +3175,215 @@
       $("set-cli-agents").value = names.join(", ");
       if (!allowed.checked && id === "opencode" && !agent.full) allowed.disabled = true;
     };
-    if (!agent.installed) box.append(note(tr("Install this CLI for the account running Anima first.", "Спершу встанови цей CLI для користувача, від якого працює Аніма.")));
-    box.append(note(tr("Run this command on Anima’s host and follow the sign-in instructions. The CLI keeps its own session.", "Виконай команду на комп’ютері Аніми та увійди за підказками. Сесію зберігає сам CLI.")),
-      el("div", { class: "row" }, el("code", { text: command }), action(tr("Copy", "Копіювати"), async e => {
-        try {
-          await copyText(command);
-          e.target.textContent = tr("Copied", "Скопійовано");
-        } catch (_) { showToast(tr("Select the command to copy it.", "Виділи команду, щоб скопіювати її.")); }
-      })));
-    if (id === "claude") box.append(note(tr("In Claude Code, type /login to sign in or switch accounts.", "У Claude Code введи /login для входу чи зміни акаунта.")));
-    if (id === "qwen") box.append(note(tr("Configure the key in ~/.qwen/settings.json.", "Вкажи ключ у ~/.qwen/settings.json.")));
+    const setup = el("div", { class: "agent-setup" });
+    const status = el("div", { class: "connection-result", role: "status", "aria-live": "polite" });
+    const browser = el("div", { class: "agent-prompt" });
+    const cancel = action(tr("Cancel", "Скасувати"), () => {
+      cancelling = true;
+      browser.replaceChildren();
+      cancel.disabled = true;
+      if (ticket) send("cancel", { ticket }).catch(() => {});
+    });
+    let disposed = false, ticket = "", busy = false, cancelling = false, promptUrl = "", timer;
+    let keyDraft = null;
+    const apiPath = "/api/connections/agents";
+    function send(operation, fields = {}) {
+      return api(apiPath, { method: "POST", headers: { "Content-Type": "application/json", "X-Anima-Setup": "1" },
+        body: JSON.stringify({ name: id, action: operation, ...fields }) });
+    }
+    function clear() {
+      for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
+      browser.replaceChildren();
+      promptUrl = "";
+    }
+    box.cleanup = () => {
+      disposed = true;
+      clearTimeout(timer);
+      clear();
+      if (ticket && busy) send("cancel", { ticket }).catch(() => {});
+    };
+    function message(reason) {
+      return ({
+        installed: tr("Installed. You can sign in now.", "Встановлено. Тепер можна увійти."),
+        verified: tr("Sign-in verified.", "Вхід перевірено."),
+        signed_out: tr("Sign in to continue.", "Увійди, щоб продовжити."),
+        host: tr("Using the host account.", "Використовується профіль компʼютера."),
+        off: tr("Disconnected from this home.", "Від’єднано від цього дому."),
+        active_task: tr("Wait for this agent to finish its task.", "Дочекайся, поки агент завершить завдання."),
+        busy: tr("Setup is in progress. Try again shortly.", "Налаштування триває. Спробуй ще раз за мить."),
+        expired: tr("This sign-in expired. Start again.", "Час входу сплив. Почни ще раз."),
+        cancelled: tr("Cancelled.", "Скасовано."),
+        local_only: tr("Open Anima through localhost or a private SSH tunnel.", "Відкрий Аніму через localhost або приватний SSH-тунель."),
+        install_failed: tr("Installation failed. Check the network and platform, or install manually.", "Встановлення не вдалося. Перевір мережу та платформу або встанови вручну."),
+        npm: tr("Install Node.js and npm for the account running Anima.", "Встанови Node.js і npm для користувача, від якого працює Аніма."),
+        tools: tr("The Google installer needs bash and curl.", "Для встановлення від Google потрібні bash і curl."),
+        missing: tr("Install the CLI first.", "Спершу встанови CLI."),
+        vault: tr("Check access to Anima’s key storage.", "Перевір доступ до сховища ключів Аніми."),
+        manual: tr("This version needs interactive sign-in. Use the terminal option below.", "Ця версія потребує інтерактивного входу. Скористайся терміналом нижче."),
+        signin_failed: tr("Sign-in failed. Try again or use the terminal.", "Вхід не вдався. Спробуй знову або через термінал."),
+        invalid: tr("Check the provider, model and key or code.", "Перевір провайдера, модель і ключ або код."),
+      })[reason] || resultMessage(reason);
+    }
+    function secretField(label, submit) {
+      return el("input", { type: "password", autocomplete: "off", placeholder: label, "aria-label": label,
+        spellcheck: "false", onkeydown: e => {
+          if (e.key === "Enter") { e.preventDefault(); submit(); }
+        } });
+    }
+    function showPrompt(data) {
+      if (!data.url || promptUrl === data.url || cancelling) return;
+      promptUrl = data.url;
+      const link = el("a", { target: "_blank", href: promptUrl, rel: "noreferrer noopener",
+        text: tr("Continue with ", "Продовжити через ") + service.name + " ↗" });
+      status.textContent = tr("Finish signing in with the provider.", "Заверши вхід на сайті провайдера.");
+      browser.replaceChildren(link);
+      if (data.device) {
+        browser.append(note(tr("Enter this code on the page you opened. Do not share it.", "Введи цей код на відкритій сторінці. Нікому його не передавай.")),
+          el("div", { class: "row" }, el("code", { text: data.device }),
+            action(tr("Copy code", "Скопіювати код"), () => copyText(data.device).catch(() => {}))));
+      } else {
+        const submit = async () => {
+          if (!input.value.trim() || button.disabled) return;
+          button.disabled = true;
+          const code = input.value.trim();
+          input.value = "";
+          try {
+            const answer = await send("code", { ticket, code });
+            if (disposed || !busy || cancelling) return;
+            if (answer.result === "invalid") { button.disabled = false; status.textContent = message("invalid"); return; }
+            browser.replaceChildren();
+            status.textContent = tr("Checking…", "Перевіряю…");
+          } catch (_) { button.disabled = false; }
+        };
+        const input = secretField(tr("Authorization code", "Код авторизації"), submit);
+        const button = action(tr("Confirm", "Підтвердити"), submit);
+        browser.append(note(tr("If the provider gives you a code, paste it here.", "Якщо провайдер показав код, встав його сюди.")), input, button);
+      }
+    }
+    async function request(operation, fields = {}) {
+      if (busy && operation !== "poll") return;
+      if (operation !== "poll") {
+        busy = true;
+        cancelling = false;
+        for (const control of setup.querySelectorAll("button, input, select")) control.disabled = true;
+        cancel.hidden = !["install", "login"].includes(operation);
+        cancel.disabled = false;
+        status.classList.remove("ok");
+        status.textContent = operation === "install" ? tr("Installing…", "Встановлюю…") :
+          operation === "login" ? tr("Connecting…", "Підключаю…") : tr("Checking…", "Перевіряю…");
+      }
+      let data;
+      try { data = await send(operation, fields); }
+      catch (err) {
+        if (ticket) send("cancel", { ticket }).catch(() => {});
+        data = { result: err.status === 403 ? "local_only" : "unavailable" };
+      }
+      if (disposed) {
+        if (data.ticket) send("cancel", { ticket: data.ticket }).catch(() => {});
+        return;
+      }
+      if (data.ticket) {
+        if (!ticket && cancelling) send("cancel", { ticket: data.ticket }).catch(() => {});
+        ticket = data.ticket;
+        showPrompt(data);
+        timer = setTimeout(() => request("poll", { ticket }), 800);
+        return;
+      }
+      clear();
+      ticket = "";
+      busy = false;
+      cancel.hidden = true;
+      if (data.agent) Object.assign(agent, data.agent);
+      if (["verified", "off", "host"].includes(data.result)) keyDraft = null;
+      if (data.result === "verified") agent.checked = true;
+      else if (["off", "host"].includes(data.result)) delete agent.checked;
+      else if (["signed_out", "rejected"].includes(data.result) && !keyDraft) agent.checked = false;
+      connectionInfo.agents[id] = agent;
+      $("service-status").textContent = connectionStatus(service);
+      status.textContent = message(data.result || "unavailable");
+      status.classList.toggle("ok", ["installed", "verified"].includes(data.result));
+      render();
+      if (data.result === "manual") {
+        const terminal = setup.querySelector("details");
+        if (terminal) terminal.open = true;
+      }
+    }
+    function render() {
+      setup.replaceChildren();
+      if (agent.supported === false) {
+        setup.append(note(agent.mode === "error" ? message("vault") : tr("This platform is unsupported.", "Ця платформа не підтримується.")));
+        return;
+      }
+      const managed = ["native", "key", "terminal"].includes(agent.mode);
+      const install = action(tr("Install for Anima", "Встановити для Аніми"), () => {
+        if (confirm(tr("Install and run this CLI for this home from ", "Встановити й запустити CLI для цього дому з ") +
+          agent.package + "?")) request("install");
+      }, agent.installed ? "ghost" : "primary");
+      if (!agent.installed) {
+        setup.append(note(tr("Install the CLI in this home’s private directory.", "Встанови CLI в окремий каталог цього дому.")),
+          install, action(tr("Check again", "Перевірити ще раз"), () => request("check")));
+        return;
+      }
+      setup.append(note(agent.private ? tr("CLI installed for this home", "CLI встановлено для цього дому") :
+        tr("CLI installed on the host", "CLI встановлено на комп’ютері Аніми")));
+      if (id === "qwen" || id === "opencode") {
+        const options = id === "qwen" ? [["dashscope", "Alibaba Cloud · International"], ["openai", "OpenAI"]] :
+          [["openai", "OpenAI"], ["anthropic", "Anthropic"], ["opencode-go", "OpenCode Go"]];
+        const provider = el("select", { "aria-label": tr("Provider", "Провайдер") },
+          ...options.map(([value, text]) => el("option", { value, text })));
+        if (keyDraft || agent.provider) provider.value = keyDraft?.provider || agent.provider;
+        const model = el("input", { type: "text", "aria-label": tr("Model ID", "ID моделі"), autocomplete: "off" });
+        function defaults() {
+          model.value = provider.value === agent.provider ? agent.model :
+            ({ dashscope: "qwen3-coder-plus", openai: "gpt-4.1", anthropic: "claude-sonnet-4-6", "opencode-go": "" })[provider.value];
+        }
+        defaults();
+        if (keyDraft) model.value = keyDraft.model;
+        const connect = () => {
+          if (busy) return;
+          if (!key.value.trim() || !model.value.trim()) { status.textContent = message("invalid"); return; }
+          keyDraft = { provider: provider.value, model: model.value.trim() };
+          const fields = { key: key.value.trim(), ...keyDraft };
+          key.value = "";
+          request("login", fields);
+        };
+        const key = secretField(tr("API key", "API-ключ"), connect);
+        provider.onchange = () => { defaults(); key.value = ""; };
+        model.placeholder = tr("Enter the model ID", "Введи ID моделі");
+        model.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); key.focus(); } };
+        setup.append(provider, el("label", {}, tr("Model ID", "ID моделі"), model), key,
+          note(tr("Checks the provider key, then saves it encrypted. Model access depends on your plan.",
+            "Спочатку перевірю ключ провайдера, потім збережу його зашифрованим. Доступ до моделі залежить від тарифу.")),
+          action(managed ? tr("Replace key", "Замінити ключ") : tr("Connect", "Підключити"), connect, "primary"));
+      } else {
+        setup.append(action(managed ? tr("Switch account", "Змінити акаунт") : tr("Sign in", "Увійти"), () => request("login"), "primary"));
+      }
+      const row = el("div", { class: "row" });
+      if (agent.mode !== "off" && (agent.mode === "key" || !["qwen", "opencode"].includes(id)))
+        row.append(action(tr("Check sign-in", "Перевірити вхід"), () => request("check")));
+      if (managed) row.append(action(tr("Disconnect", "Від’єднати"), () => {
+        if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");
+      }));
+      if (agent.mode === "off") row.append(action(tr("Use host profile", "Використати профіль комп’ютера"), () => request("host")));
+      setup.append(row);
+      const advanced = el("details", { class: "connection-advanced" },
+        el("summary", { text: tr("Terminal and installation", "Термінал і встановлення") }));
+      const command = "anima cli-agents login " + id;
+      advanced.append(note(tr("Run as the user of this home. Specify --home before cli-agents for a custom home.",
+        "Виконай від користувача цього дому. Для іншої папки додай --home перед cli-agents.")),
+        el("div", { class: "row" }, el("code", { text: command }),
+        action(tr("Copy", "Копіювати"), () => copyText(command).catch(() => {}))));
+      if (!agent.private) advanced.append(install);
+      setup.append(advanced);
+    }
+    cancel.hidden = true;
+    box.append(setup, status, browser, cancel, note(tr("Sign-in applies now. Save settings to change delegation.",
+      "Вхід діє одразу. Щоб змінити дозвіл на делегування, збережи налаштування.")));
+    render();
     if (agent.full || id === "opencode") box.append(note(agent.full ?
       tr("This agent has full access on this host.", "Цей агент має повний доступ на цьому комп’ютері.") :
-      tr("OpenCode requires a separate full-access grant through the CLI.", "Для OpenCode потрібен окремий дозвіл на повний доступ через CLI.")));
+      tr("OpenCode needs a separate grant on the host: anima cli-agents allow opencode --full-access",
+        "Для OpenCode потрібен окремий дозвіл на комп’ютері Аніми — anima cli-agents allow opencode --full-access")));
     box.append(el("label", { class: "row" }, allowed, tr("Allow background tasks", "Дозволити фонові завдання")));
     if (!$("set-server-mode").checked) box.append(note(tr("Background tasks need Server Mode.", "Для фонових завдань потрібен серверний режим.")),
       action(tr("General settings", "Загальні налаштування"), () => setSettingsSection("general")));

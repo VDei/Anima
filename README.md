@@ -164,7 +164,7 @@ For the other settings below, use **Check connection** where available. Checking
 - **Claude, Gemini, OpenAI and OpenRouter** have links to their API key pages. For a ChatGPT subscription, choose **ChatGPT → Connect** and finish in the browser. ChatGPT sign-in and sign-out take effect immediately. See [remote sign-in](docs/DEPLOY_VPS.md#4-connecting-chatgpt--codex-subscription-on-a-headless-vps) for a home running elsewhere.
 - **Email** takes a dedicated address and an app password. Choose Gmail, iCloud, Yahoo or your own IMAP and SMTP hosts. Changing a recognized address updates preset servers and clears the previous login. Review custom servers manually. The check opens the inbox read-only and tests SMTP login if configured. It never fetches or sends a letter. Leave SMTP blank for an inbox only. A local Maildir takes priority over IMAP. Review the allowed creator addresses and the two mail switches before saving.
 - **Telegram** takes a BotFather token and a chat ID. If you leave the ID blank, the first person to message the bot can pair it. The connection check verifies only the bot token. **GitHub** checks the account, and individual features may need more permissions.
-- **Background agents** use their own CLI sign-ins on the host. An installed program may still need a login. You can allow delegation separately for each agent. [Agent setup and examples](docs/CLI_AGENT_NOTES.md) explain the permissions.
+- **Background agents** can use a CLI already on the host or install one in the home. Select an agent to sign in, check its account and decide separately whether it may receive tasks. [Agent setup and examples](docs/CLI_AGENT_NOTES.md) explain the permissions.
 - **Local servers, bridges and advanced MCP** use their existing connection methods. Use the MCP editor for per-server settings. Values for custom environment variable names remain in the service environment or `.env`. Checks are unavailable for custom model URLs.
 
 **Saved credentials.** Catalog keys and OAuth credentials are encrypted per server in the home database. Anima encrypts other API keys, app passwords, service tokens and ChatGPT tokens in the home’s `.credentials/` directory. The corresponding fields in `config.json` and `chatgpt_auth.json` contain references. The encryption key lives in macOS Keychain, Windows Credential Manager or a private Linux key file. [Service keys and backups](docs/DEPLOY_VPS.md#credential-storage) covers systemd and custom locations. This protects a copy of the settings files. A process running as the same user can still use the credentials. Protect access to that account, the Web UI, your backups and any private URLs.
@@ -334,6 +334,7 @@ anima computer-bridge [--host 127.0.0.1] [--port 8425] [--token TOKEN]
 anima browser-bridge [--host 127.0.0.1] [--port 8426] [--token TOKEN] [--idle-timeout 300]
 anima server-mode on|off|status                    # Control shell, self-editing and CLI delegation
 anima cli-agents [status]                          # Show installed programs and permissions
+anima cli-agents login NAME                        # Interactive sign-in for this home
 anima cli-agents allow NAME [--full-access]        # Allow one CLI
 anima cli-agents deny NAME                         # Withdraw one permission
 anima cli-agents off                               # Withdraw all CLI permissions
@@ -377,6 +378,8 @@ Clients sending an ordinary letter to `POST /api/message` can set `Idempotency-K
 ### Agent CLIs
 
 A resident can hand a self-contained task to an installed CLI, continue her own work or sleep, then review the result. She chooses whether to delegate and names the agent. The program runs under the account that runs Anima and uses its own sign-in and quota. For example, `anima chatgpt connect` sets up a model for the home. Codex CLI needs its own sign-in.
+
+Open **Settings → Connections → Background agents** on localhost or through an SSH tunnel. Choose an agent. If the program is missing, choose **Install for Anima** and review the source. Use **Sign in** for a browser login or **Connect** for a provider key. For an interactive provider menu, use **Terminal and installation**. See [account setup](docs/CLI_AGENT_NOTES.md#connecting-an-agent) for the five sign-in methods, storage and disconnect behavior.
 
 Delegation starts **off**. It requires Server Mode and at least one allowed CLI. The CLI task runner is unavailable on Windows. On a machine where you already use Server Mode, install and sign in to Codex as the service user, then run these commands in the same home.
 

@@ -1,0 +1,300 @@
+"""Exercise the real subprocess boundary without installing a package or contacting a provider."""
+
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+from cryptography.fernet import Fernet
+
+from anima import cli
+from anima.core import agent_profiles as profiles
+from anima.web import agent_setup, connections
+from anima.web.server import create_server
+from test_cli_agents import home, settled, started, until  # noqa: F401
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX CLIs")
+
+
+@pytest.fixture
+def setup(home, monkeypatch, tmp_path):
+    key = tmp_path / "key"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    monkeypatch.setenv("ANIMA_SECRET_KEY_FILE", str(key))
+    monkeypatch.setenv("OPENAI_API_KEY", "not-for-setup")
+    session = agent_setup.AgentSetup(home)
+    yield session
+    session.close()
+
+
+def executable(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\nimport os, sys, time, json\nfrom pathlib import Path\n" + body)
+    path.chmod(0o700)
+
+
+def poll(setup, name, answer, field="result"):
+    deadline = time.monotonic() + 10
+    while field not in answer:
+        assert "result" not in answer and time.monotonic() < deadline, answer
+        time.sleep(0.03)
+        answer = setup.handle({"name": name, "action": "poll", "ticket": answer["ticket"]})
+    return answer
+
+
+def perform(setup, name, action, **extra):
+    return poll(setup, name, setup.handle({"name": name, "action": action, **extra}))["result"]
+
+
+CODEX = """
+assert "ANIMA_SECRET_KEY_FILE" not in os.environ and "OPENAI_API_KEY" not in os.environ
+folder = Path(os.environ["CODEX_HOME"])
+if "--version" in sys.argv:
+    print("codex 1")
+elif "--device-auth" in sys.argv:
+    print("private diagnostic never returned", flush=True)
+    print("https://auth.openai.com/codex/device\\n  ABCD-12345", flush=True)
+    while not (folder / "confirm").exists(): time.sleep(0.02)
+    (folder / "session").write_text("private")
+elif "status" in sys.argv:
+    sys.exit(0 if (folder / "session").exists() else 1)
+else:
+    assert "workspace-write" in sys.argv and (folder / "session").read_text() == "private"
+    print("agent ran in the correct account")
+"""
+
+
+def test_private_install_login_delegation_disconnect(home, setup, tmp_path):
+    executable(tmp_path / "bin/node", "")
+    executable(tmp_path / "bin/npm", f"""
+assert sys.argv[-1] == "@openai/codex"
+assert list(json.loads(Path("package.json").read_text())["allowScripts"]) == ["@openai/codex"]
+assert 'OPENAI_API_KEY' not in os.environ
+target = Path(sys.argv[sys.argv.index("--prefix") + 1]) / "node_modules/.bin/codex"
+target.parent.mkdir(parents=True)
+target.write_text({("#!" + sys.executable + chr(10) + "import os,sys,time; from pathlib import Path" + chr(10) + CODEX)!r})
+target.chmod(0o700)
+""")
+    assert perform(setup, "codex", "install", package="not-used") == "installed"
+    executable(tmp_path / "bin/codex", "raise SystemExit(4)")
+    assert profiles.program(home.config.home, "codex").startswith(str(home.config.home))
+    answer = poll(setup, "codex", setup.handle({"name": "codex", "action": "login"}), "url")
+    assert answer["device"] == "ABCD-12345" and "diagnostic" not in str(answer)
+    assert "ABCD-12345" not in str(connections.overview(home.config))
+    with pytest.raises(agent_setup.SetupError, match="expired"):
+        setup.handle({"action": "poll", "name": "codex", "ticket": "wrong"})
+    with pytest.raises(agent_setup.SetupError, match="busy"):
+        setup.handle({"action": "login", "name": "codex"})
+    profile = next(profiles.root(home.config.home, "codex").glob("profile-*"))
+    (profile / ".codex/confirm").touch()
+    assert poll(setup, "codex", answer)["result"] == "verified"
+    assert perform(setup, "codex", "check") == "verified"
+    task, folder = started(home)
+    assert settled(home, task)["status"] == "done"
+    assert "agent ran in the correct account" in (folder / "answer.txt").read_text()
+    assert perform(setup, "codex", "disconnect") == "off"
+    assert not profile.exists()
+    assert not home.cli_agents.start(being_id="primary", agent="codex", goal="hi")["ok"]
+    assert perform(setup, "codex", "host") == "host"
+    assert profiles.managed_env(home.config.home, "codex") is None
+
+
+@pytest.mark.parametrize("name,url", [("claude","https://claude.ai/oauth/authorize?state=a"),
+                                      ("agy","https://accounts.google.com/o/oauth2/v2/auth?state=a")])
+def test_manual_code_and_failed_replacement_preserve_first_session(home, setup, tmp_path, name, url):
+    path = tmp_path / "bin" / name
+    executable(path, f"""
+if "--help" in sys.argv: print("login")
+elif "status" in sys.argv or "--status" in sys.argv:
+    sys.exit(0 if Path("ok").exists() else 1)
+elif "login" in sys.argv:
+    print("https://unrelated.example/oauth\\n{url}", flush=True)
+    if input() != "valid#state": sys.exit(1)
+    Path("ok").touch()
+""")
+    for code, result in (("valid#state", "verified"), ("wrong", "signin_failed")):
+        answer = poll(setup, name, setup.handle({"action": "login", "name": name}), "url")
+        assert answer["url"] == url
+        req = {"ticket": answer["ticket"], "action": "code", "name": name}
+        with pytest.raises(agent_setup.SetupError, match="invalid"):
+            setup.handle({**req, "code": "two\nlines"})
+        setup.handle({**req, "code": code})
+        assert poll(setup, name, answer)["result"] == result
+        assert perform(setup, name, "check") == "verified"
+        assert len(list(profiles.root(home.config.home, name).glob("profile-*"))) == 1
+    assert home.config.cli_agents == ["codex"]
+
+
+@pytest.mark.parametrize("name,provider", [("qwen","dashscope"), ("opencode","openai"), ("opencode","anthropic"), ("opencode","opencode-go")])
+def test_key_in_vault_and_only_sent_to_selected_cli(home, setup, monkeypatch, tmp_path, name, provider):
+    secret = "sample-agent-only-value"
+    checked = []
+    monkeypatch.setattr(agent_setup, "_check_key", lambda p,k: checked.append((p,k)) or "verified")
+    executable(tmp_path / "bin" / name, f"""
+value = os.environ[{profiles.KEYS[name][provider]!r}]
+assert "--model" in sys.argv and sys.argv[sys.argv.index("--model")+1] in ("model-1", "{provider}/model-1")
+assert "ANIMA_SECRET_KEY_FILE" not in os.environ
+assert "ANIMA_AGENT_KEY_NAME" not in os.environ
+print("answer " + value[:7], end="", flush=True)
+time.sleep(0.1)
+print(value[7:])
+print(value, file=sys.stderr)
+""")
+    assert perform(setup, name, "login", key=secret, provider=provider, model="model-1") == "verified"
+    assert checked == [("opencode_go" if provider == "opencode-go" else provider,secret)]
+    info = profiles.account(home.config.home, name)
+    folder = profiles.root(home.config.home, name)
+    assert "key" not in info and secret not in (folder / profiles.ACCOUNT).read_text()
+    assert secret not in str(connections.overview(home.config))
+    assert secret not in str(profiles.managed_env(home.config.home, "codex"))
+    assert not home.config.cli_agents_full_access
+    if name == "opencode":
+        assert not home.cli_agents.start(being_id="primary", agent=name, goal="hi")["ok"]
+    home.config.mutate(lambda c: setattr(c, "cli_agents", [name]))
+    if name == "opencode":
+        home.config.mutate(lambda c: setattr(c, "cli_agents_full_access", [name]))
+    task, work = started(home, agent=name)
+    row = settled(home, task)
+    assert row["status"] == "done" and secret not in str(row)
+    for f in ("answer.txt", "log.txt", "report.md"):
+        assert secret not in (work / f).read_text()
+    assert "[redacted]" in (work / "answer.txt").read_text()
+    assert perform(setup, name, "disconnect") == "off"
+    assert not list((folder/".credentials").glob("*.bin"))
+
+
+def test_cancel_is_scoped_and_drops_challenge(setup, tmp_path):
+    executable(tmp_path / "bin/codex", CODEX)
+    answer = poll(setup, "codex", setup.handle({"action": "login", "name": "codex"}), "url")
+    with pytest.raises(agent_setup.SetupError):
+        setup.handle({"action": "cancel", "name": "agy", "ticket": answer["ticket"]})
+    setup.handle({"action": "cancel", "name": "codex", "ticket": answer["ticket"]})
+    assert poll(setup, "codex", answer)["result"] == "cancelled"
+    assert not list(profiles.root(setup.home,"codex").glob("profile-*"))
+
+
+def test_busy_account_cannot_be_removed(home, setup, tmp_path):
+    executable(tmp_path / "bin/codex", "time.sleep(25)")
+    task, _ = started(home)
+    assert perform(setup, "codex", "disconnect") == "active_task"
+    assert profiles.account(home.config.home,"codex")["mode"] == "host"
+    home.subagents.cancel(task)
+    settled(home,task)
+
+
+def test_failed_install_keeps_original_cli(setup, tmp_path):
+    executable(tmp_path / "bin/node","")
+    executable(tmp_path / "bin/npm","sys.exit(1)")
+    path = tmp_path / "bin/qwen"
+    executable(path,"print('installed')")
+    assert perform(setup, "qwen", "install") == "install_failed"
+    assert profiles.program(setup.home,"qwen") == str(path)
+    assert not list(profiles.root(setup.home,"qwen").glob(".install-*"))
+
+
+def test_host_versions_without_login_have_terminal_fallback(home, setup, monkeypatch, tmp_path):
+    executable(tmp_path / "bin/agy", """
+if "--help" in sys.argv: print("Available subcommands:\\n  install\\n  --sandbox",file=sys.stderr)
+else: Path("signed-in").touch()
+""")
+    assert perform(setup,"agy","login") == "manual"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    assert cli.main(["--home",str(home.config.home),"cli-agents","login","agy"]) == 0
+    assert (Path(profiles.managed_env(home.config.home,"agy")["HOME"])/"signed-in").exists()
+    assert home.config.cli_agents == ["codex"]
+
+
+def test_choices_are_fixed_before_contacting_service(home, setup, monkeypatch, tmp_path):
+    executable(tmp_path/"bin/qwen","")
+    with pytest.raises(agent_setup.SetupError):
+        setup.handle({"name": "other", "action": "install"})
+    with pytest.raises(agent_setup.SetupError):
+        setup.handle({"name":"claude","action":"run"})
+    monkeypatch.setattr(agent_setup,"_check_key",lambda *a: pytest.fail("unexpected request"))
+    assert perform(setup,"qwen","login",provider="custom",model="model",key="test-value") == "invalid"
+    assert perform(setup,"qwen","login",provider="openai",model="../invalid",key="test-value") == "invalid"
+    assert not (profiles.root(home.config.home,"qwen")/profiles.ACCOUNT).exists()
+
+
+def test_api_is_explicit_and_never_grants_full_access(home, tmp_path):
+    server = create_server(home, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever,args=(0.01,),daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/api/connections/agents"
+        body = json.dumps({"action":"check","name":"opencode","full":True}).encode()
+        headers = {"Content-Type":"application/json"}
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(urllib.request.Request(url, body, headers))
+        assert err.value.code == 403
+        headers["X-Anima-Setup"] = "1"
+        with urllib.request.urlopen(urllib.request.Request(url,body,headers)) as r:
+            assert r.headers["Cache-Control"] == "no-store"
+            assert json.load(r)["ticket"]
+        assert not home.config.cli_agents_full_access
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_shutdown_stops_login_and_drops_temporary_profile(setup, tmp_path):
+    executable(tmp_path / "bin/codex", CODEX)
+    answer = poll(setup, "codex", setup.handle({"action": "login", "name": "codex"}), "url")
+    setup.close()
+    assert not setup.jobs["codex"].thread.is_alive()
+    assert not setup.jobs["codex"].prompt
+    with pytest.raises(agent_setup.SetupError, match="expired"):
+        setup.handle({"name": "codex", "action": "poll", "ticket": answer["ticket"]})
+    assert not list(profiles.root(setup.home, "codex").glob("profile-*"))
+
+
+def test_rejected_new_key_does_not_replace_working_profile(setup, tmp_path, monkeypatch):
+    executable(tmp_path / "bin/qwen", "")
+    def check(provider, key):
+        if provider == "openai":
+            raise urllib.error.HTTPError("https://api.openai.com", 401, "private failure detail", {}, None)
+        return "verified"
+    monkeypatch.setattr(agent_setup, "_check_key", check)
+    assert perform(setup, "qwen", "login", provider="dashscope", key="working-example", model="first") == "verified"
+    assert perform(setup, "qwen", "login", provider="openai", key="second-example", model="second") == "rejected"
+    env = profiles.managed_env(setup.home, "qwen")
+    assert env["OPENAI_API_KEY"] == "working-example" and env["OPENAI_MODEL"] == "first"
+    assert env["OPENAI_BASE_URL"].startswith("https://dashscope-intl.aliyuncs.com/")
+    assert len(list(profiles.root(setup.home, "qwen").glob("profile-*"))) == 1
+
+
+def test_google_install_stays_in_runtime_and_does_not_change_account(setup, tmp_path, monkeypatch):
+    import io
+
+    class Vendor:
+        def open(self, url, timeout):
+            assert url == "https://antigravity.google/cli/install.sh"
+            return io.BytesIO(b'#!/bin/bash\nmkdir -p "$HOME/.local/bin"\n'
+                              b'printf "#!/bin/sh\\necho version\\n" > "$HOME/.local/bin/agy"\n'
+                              b'chmod 700 "$HOME/.local/bin/agy"\n')
+    monkeypatch.setattr(agent_setup, "_http_opener", lambda url, block_redirects: Vendor())
+    assert perform(setup, "agy", "install") == "installed"
+    assert profiles.program(setup.home, "agy") == str(profiles.root(setup.home, "agy") / "runtime/.local/bin/agy")
+    assert not (tmp_path / "account/.local/bin/agy").exists()
+    assert profiles.account(setup.home, "agy")["mode"] == "host"
+
+
+def test_failed_status_never_publishes_native_profile(setup, tmp_path):
+    executable(tmp_path / "bin/claude", "sys.exit(1 if 'status' in sys.argv else 0)")
+    assert perform(setup, "claude", "login") == "signin_failed"
+    assert profiles.account(setup.home, "claude")["mode"] == "host"
+    assert not list(profiles.root(setup.home, "claude").glob("profile-*"))
+
+
+def test_auth_prompts_are_provider_specific():
+    assert not agent_setup._prompt("agy", "https://claude.ai/oauth/authorize?s=foo")
+    assert not agent_setup._prompt("claude", "https://claude.ai.example.org/authorize")
+    assert not agent_setup._prompt("codex", "https://auth.openai.com/codex/device")
+    assert not agent_setup._prompt("codex", "https://auth.openai.com/other\nABCD-12345")
+    prompt = agent_setup._prompt("codex", "\033[1mhttps://auth.openai.com/codex/device\033[0m\n   VV77-RJ2T\n")
+    assert prompt == {"url": "https://auth.openai.com/codex/device", "device": "VV77-RJ2T"}

@@ -2204,6 +2204,80 @@ test("Connections on a phone can check a mailbox, add two keys and save only the
     assert.deepEqual(errors, []);
   }));
 
+test("agent setup installs, authorizes and keeps delegation a separate choice", () =>
+  withPage({ viewport: { width: 390, height: 840 } }, async (page, base) => {
+    const calls = [];
+    await smallHome(page, base, { state: { ui_language: "en", cli_agents: [] },
+      others: { "/api/connections": { sources: {}, checks: [], agents: {
+        codex: { installed: false, mode: "host", package: "@openai/codex" },
+        opencode: { installed: true, mode: "host", full: false },
+      } } } });
+    await page.route(base + "/api/connections/agents", route => {
+      const data = route.request().postDataJSON();
+      calls.push(data);
+      assert.equal(route.request().headers()["x-anima-setup"], "1");
+      const agent = { installed: true, private: true, mode: "host" };
+      const json = data.action === "install" ? { agent, result: "installed" } :
+        data.action === "login" ? { ticket: "ticket", url: "https://auth.openai.com/codex/device", device: "ABCD-12345" } :
+        { result: "verified", agent: { ...agent, mode: "native" } };
+      return route.fulfill({ json });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="codex"]');
+    page.once("dialog", dialog => dialog.accept());
+    await page.click(".agent-setup button.primary");
+    await page.locator(".agent-setup button.primary", { hasText: "Sign in" }).click();
+    assert.equal(await page.textContent(".agent-prompt code"), "ABCD-12345");
+    assert.equal(await page.getAttribute(".agent-prompt a", "href"), "https://auth.openai.com/codex/device");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.equal(await page.locator(".agent-prompt code").count(), 0);
+    assert.ok(!await page.isChecked("#agent-allowed"));
+    assert.deepEqual(calls.map(x => x.action), ["install", "login", "poll"]);
+    await page.click("#connections-back");
+    await page.click('[data-service="opencode"]');
+    assert.ok(await page.isDisabled("#agent-allowed"));
+    assert.ok(await page.isVisible(".agent-setup button.primary"));
+    assert.ok(await page.evaluate(() => document.querySelector("#settings-dialog").scrollWidth <= innerWidth));
+  }));
+
+test("agent setup clears keys on provider changes and cancels abandoned login", () =>
+  withPage({}, async (page, base) => {
+    const calls = [];
+    await smallHome(page, base, { state: { ui_language: "uk" },
+      others: { "/api/connections": { sources: {}, checks: [], agents: {
+        qwen: { installed: true }, agy: { installed: true },
+      } } } });
+    await page.route(base + "/api/connections/agents", route => {
+      const data = route.request().postDataJSON();
+      calls.push(data);
+      const json = data.name === "qwen" ? { result: "verified", agent: { installed: true, mode: "key", model: data.model, provider: data.provider } } :
+        data.action === "cancel" ? { result: "cancelled" } : { ticket: "abc", url: "https://accounts.google.com/o/oauth2/v2/auth?state=a" };
+      return route.fulfill({ json });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="qwen"]');
+    const key = page.locator('.agent-setup input[type="password"]');
+    await key.fill("initial-test-value");
+    await page.selectOption(".agent-setup select", "openai");
+    assert.equal(await key.inputValue(), "");
+    await key.fill("replaced-test-value");
+    await key.press("Enter");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.equal(await key.inputValue(), "");
+    assert.equal(calls[0].provider, "openai");
+    assert.equal(calls[0].key, "replaced-test-value");
+    await page.click("#connections-back");
+    await page.click('[data-service="agy"]');
+    await page.click(".agent-setup button.primary");
+    await page.waitForSelector(".agent-prompt a");
+    const cancellation = page.waitForRequest(r => r.url().endsWith("/agents") && r.postDataJSON().action === "cancel");
+    await page.click("#connections-back");
+    assert.equal((await cancellation).postDataJSON().ticket, "abc");
+    assert.equal(await page.locator(".agent-prompt a").count(), 0);
+  }));
+
 test("Connections restore shared controls, stage removals and keep CLI delegation separate", () => withPage({}, async (page, base) => {
   const errors = [], saves = [];
   page.on("pageerror", e => errors.push(e.message));

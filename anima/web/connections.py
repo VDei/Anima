@@ -18,7 +18,8 @@ from typing import Any
 from ..channels.email_channel import server_and_port
 from ..channels.telegram import wrong_setting
 from ..config import OPENCODE_GO_URL, PROVIDER_PRESETS, Config
-from ..core.cli_agents import AGENTS, installed
+from ..core import agent_profiles
+from ..core.cli_agents import AGENTS
 from ..credentials import public_url
 from ..tools.web import _http_opener
 
@@ -67,8 +68,8 @@ def overview(cfg: Config) -> dict[str, Any]:
         for name in MODELS | FIELDS.keys():
             saved = (name in FIELDS and getattr(cfg, FIELDS[name])) or (name in ALIASES and cfg.api_keys.get(name))
             sources[name] = "saved" if saved else "external" if _credential(cfg, name) else "none"
-        agents = {name: {"installed": bool(installed(agent)), "full": name in cfg.cli_agents_full_access}
-                  for name, agent in AGENTS.items()}
+        agents = {name: {**agent_profiles.describe(cfg.home, name), "full": name in cfg.cli_agents_full_access}
+                  for name in AGENTS}
     return {"sources": sources, "agents": agents, "checks": [*CHECK_URLS, "email"]}
 
 
@@ -253,7 +254,7 @@ def _check_mail(account: tuple, password: str) -> str:
 def _check_key(name: str, secret: str) -> str:
     # Each provider has a fixed read-only endpoint. Never send a stored
     # credential to a URL from a form, or return a provider body/error.
-    url = CHECK_URLS[name]
+    url = "https://dashscope-intl.aliyuncs.com/api/v1/models" if name == "dashscope" else CHECK_URLS[name]
     headers = {"Accept": "application/json"}
     if name == "telegram":
         if wrong_setting(secret, ""):

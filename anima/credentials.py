@@ -120,6 +120,10 @@ def _cipher(*, create: bool) -> Fernet:
 
 
 def _entries(path: Path, doc: dict) -> Iterator[tuple[dict, str, str]]:
+    if path.name == "agent-account.json":
+        if doc.get("key"):
+            yield doc, "key", "agent_key"
+        return
     fields = ("access_token", "refresh_token", "id_token") if path.name == "chatgpt_auth.json" else _FIELDS
     for name in fields:
         if doc.get(name):

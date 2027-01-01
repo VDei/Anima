@@ -1632,6 +1632,13 @@ details summary {
 .connection-result { font-size: 13px; color: var(--ink); }
 .connection-result.ok { color: var(--ok); font-weight: 600; }
 #service-fields { overflow-wrap: anywhere; }
+.agent-setup, .agent-prompt:not(:empty) { display: grid; gap: 12px; min-width: 0; }
+.agent-prompt:not(:empty) { border-left: 2px solid var(--accent); padding-inline-start: 14px; }
+.agent-setup .row, .agent-prompt .row { flex-wrap: wrap; }
+.agent-setup details[open] { display: grid; gap: 10px; }
+.agent-setup > button, .agent-prompt button { justify-self: start; }
+.agent-prompt code { font-size: 18px; letter-spacing: 0.06em; }
+.agent-prompt:empty, .agent-setup .row:empty, #service-fields button[hidden] { display: none; }
 @media (max-width: 600px) {
   #settings-dialog .modal-sub { display: none; }
   #settings-dialog .settings-pane { padding: 14px; }

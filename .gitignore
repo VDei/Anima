@@ -17,6 +17,7 @@ dist/
 chatgpt_auth.json
 config.json
 .credentials/
+agent-clis/
 vault.key
 backups/
 exports/

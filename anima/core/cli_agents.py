@@ -34,6 +34,7 @@ from ..tools.documents import write_private_bytes
 from ..tools.mcp_client import _SAFE_BASE_ENV_KEYS
 from ..tools.server import _family, _signal
 from ..tools.web import redact_known_secrets
+from . import agent_profiles
 from .being import BeingRoom
 from .tasks import TaskContinuityManager
 
@@ -113,17 +114,28 @@ def why_not(config: Any, name: str) -> str:
         return f"Your creator has not allowed {agent.title}. They can with `anima cli-agents allow {name}`."
     if not agent.limited and name not in config.cli_agents_full_access:
         return f"{agent.title} has no mode that limits it to its folder, so your creator has to allow it with `anima cli-agents allow {name} --full-access`."
+    try:
+        if agent_profiles.account(config.home, name)["mode"] == "off":
+            return f"Sign in to {agent.title} in Settings first."
+    except (OSError, ValueError, TypeError):
+        return "Check this agent's account in Settings."
     return ""
 
 
-def installed(agent: AgentCLI) -> str:
+def installed(agent: AgentCLI, home: Path | None = None) -> str:
+    if home is not None:
+        return agent_profiles.program(home, agent.program)
     return shutil.which(agent.program) or ""
 
 
-def _environment(config: Any, mark: str) -> dict[str, str]:
+def _environment(config: Any, mark: str, agent: str = "") -> dict[str, str]:
     """HOME lets the CLI find its own sign-in. Of the keys of the home it gets only those that the creator names."""
+    if agent and (private := agent_profiles.managed_env(config.home, agent)) is not None:
+        return {**private, _MARK: mark}
     env = {key: os.environ[key] for key in _SAFE_BASE_ENV_KEYS if key in os.environ}
     for name in map(str, config.cli_agents_env):
+        if name in {"ANIMA_AGENT_KEY_NAME", "ANIMA_AGENT_MODEL"}:
+            continue
         if value := config._lookup_env_or_dotenv(name):
             env[name] = value
     return {**env, "TERM": "dumb", "NO_COLOR": "1", _MARK: mark}
@@ -161,7 +173,7 @@ class CliAgentRunner:
         config.refresh()
         if problem := why_not(config, name):
             return {"ok": False, "error": problem}
-        if not installed(AGENTS[name]):
+        if not installed(AGENTS[name], config.home):
             return {"ok": False, "error": f"`{AGENTS[name].program}` is not installed here, or not in the PATH of the home."}
         if not text or len(text) > MAX_GOAL_CHARS:
             raise ValueError(f"A task needs a goal of 1 to {MAX_GOAL_CHARS:,} characters. For more, name a file of your room in `files`.")
@@ -260,7 +272,7 @@ class CliAgentRunner:
         with (folder / "log.txt").open("ab") as errors:
             return subprocess.Popen(
                 [sys.executable, "-m", "anima.core.cli_agents", str(self.world.config.home), str(task_id), str(slot_fd)],
-                cwd=Path(__file__).resolve().parents[2], env=_environment(self.world.config, job["mark"]), pass_fds=held,
+                cwd=Path(__file__).resolve().parents[2], env=_environment(self.world.config, job["mark"], name), pass_fds=held,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
             )
 
@@ -300,7 +312,7 @@ class CliAgentRunner:
         config, lines = self.world.config, []
         for name, agent in AGENTS.items():
             if name in config.cli_agents:
-                state = why_not(config, name) or ("not installed" if not installed(agent) else "full access to this account" if name in config.cli_agents_full_access
+                state = why_not(config, name) or ("not installed" if not installed(agent, config.home) else "full access to this account" if name in config.cli_agents_full_access
                                                   else "writes only in the folder of its task")
                 lines.append(f"- {name} ({agent.title}): {state}")
         return "\n".join(lines)
@@ -312,14 +324,29 @@ class CliAgentRunner:
 class _Kept(threading.Thread):
     """Writes what a CLI says into a file at once, so that a crash does not lose it. Of too much it keeps the beginning and the end."""
 
-    def __init__(self, pipe: BinaryIO, file: Path, most: int) -> None:
+    def __init__(self, pipe: BinaryIO, file: Path, most: int, secret: bytes = b"") -> None:
         super().__init__(daemon=True)
         self.pipe, self.file, self.most = pipe, file, most
+        self.secret = secret
+
+    def _parts(self) -> Iterator[bytes]:
+        # Keep a partial match across pipe reads. Never write the agent key to a room.
+        tail = b""
+        while part := self.pipe.read(65_536):
+            if not self.secret:
+                yield part
+                continue
+            data = (tail + part).replace(self.secret, b"[redacted]")
+            cut = max(0, len(data) - len(self.secret) + 1)
+            yield data[:cut]
+            tail = data[cut:]
+        if tail:
+            yield tail
 
     def run(self) -> None:
         room, last, left_out = self.most * 2 // 3, bytearray(), 0
         with self.pipe, self.file.open("ab", buffering=0) as out:
-            while part := self.pipe.read(65_536):
+            for part in self._parts():
                 out.write(part[:room])
                 last += part[room:]
                 room -= min(room, len(part))
@@ -464,10 +491,27 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
     options = agent.full if name in config.cli_agents_full_access else agent.limited
     if not agent.stdin and "instructions" in job:
         options = tuple(arg.replace("TASK.md", job["instructions"]) if arg == _IN_FILE else arg for arg in options)
+    program = installed(agent, config.home)
+    if not program:
+        return "failed", f"{agent.title} is no longer installed."
+    env = dict(os.environ)
+    key_name = env.pop("ANIMA_AGENT_KEY_NAME", "")
+    secret = env.get(key_name, "").encode() if key_name in agent_profiles.KEYS.get(name, {}).values() else b""
+    model = env.pop("ANIMA_AGENT_MODEL", "")
+    if name == "agy" and env.get("HOME") and Path(env["HOME"]).parent == agent_profiles.root(config.home, name):
+        # Some official builds have no server mode and reject --no-server.
+        help_text = subprocess.run([program, "--help"], cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10).stdout
+        if b"--sandbox" in help_text and b"--no-server" not in help_text:
+            options = tuple(flag for flag in options if flag != "--no-server")
+    if name == "opencode" and model:
+        options = (*options[:-1], "--model", model, options[-1])
+    if name == "qwen" and secret:
+        options = (*options, "--auth-type", "openai", "--model", env["OPENAI_MODEL"])
     with (folder / "goal.md").open("rb") if agent.stdin else open(os.devnull, "rb") as goal:
-        cli = subprocess.Popen([installed(agent) or agent.program, *options], cwd=folder / "work", stdin=goal,
+        cli = subprocess.Popen([program, *options], env=env, cwd=folder / "work", stdin=goal,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
-    readers = [_Kept(cli.stdout, folder / "answer.txt", MAX_ANSWER_BYTES), _Kept(cli.stderr, folder / "log.txt", MAX_LOG_BYTES)]
+    readers = [_Kept(cli.stdout, folder / "answer.txt", MAX_ANSWER_BYTES, secret), _Kept(cli.stderr, folder / "log.txt", MAX_LOG_BYTES, secret)]
     for reader in readers:
         reader.start()
     until, ended = time.monotonic() + 60 * job["minutes"], None
