@@ -381,6 +381,8 @@ A resident can hand a self-contained task to an installed CLI, continue her own 
 
 Open **Settings → Connections → Background agents** on localhost or through an SSH tunnel. Choose an agent. If the program is missing, choose **Install for Anima** and review the source. Use **Sign in** for a browser login or **Connect** for a provider key. For an interactive provider menu, use **Terminal and installation**. See [account setup](docs/CLI_AGENT_NOTES.md#connecting-an-agent) for the five sign-in methods, storage and disconnect behavior.
 
+On macOS, **Connect on Mac** uses the Antigravity session of the user running Anima. Confirm this choice to reuse an existing session or start a Google sign-in. New Claude Code and Codex connections use their own configuration directories with macOS Keychain. Sign-in and permission to delegate tasks are separate choices.
+
 Delegation starts **off**. It requires Server Mode and at least one allowed CLI. The CLI task runner is unavailable on Windows. On a machine where you already use Server Mode, install and sign in to Codex as the service user, then run these commands in the same home.
 
 ```bash

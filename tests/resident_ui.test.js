@@ -2241,6 +2241,30 @@ test("agent setup installs, authorizes and keeps delegation a separate choice", 
     assert.ok(await page.evaluate(() => document.querySelector("#settings-dialog").scrollWidth <= innerWidth));
   }));
 
+test("Antigravity asks before connecting the Mac session", () =>
+  withPage({}, async (page, base) => {
+    const calls = [];
+    const agy = { installed: true, mode: "off", shared_login: true };
+    await smallHome(page, base, { state: { ui_language: "en", cli_agents: [] },
+      others: { "/api/connections": { sources: {}, checks: [], agents: { agy } } } });
+    await page.route(base + "/api/connections/agents", route => {
+      calls.push(route.request().postDataJSON());
+      return route.fulfill({ json: { result: "verified", agent: { ...agy, mode: "native", mac_keychain: true } } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="agy"]');
+    assert.match(await page.textContent(".agent-setup"), /shares the Mac/);
+    page.once("dialog", dialog => dialog.dismiss());
+    await page.click(".agent-setup button.primary");
+    assert.deepEqual(calls, []);
+    page.once("dialog", dialog => dialog.accept());
+    await page.click(".agent-setup button.primary");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.deepEqual(calls, [{ name: "agy", action: "login", confirm_mac_session: true }]);
+    assert.ok(!await page.isChecked("#agent-allowed"));
+  }));
+
 test("agent setup clears keys on provider changes and cancels abandoned login", () =>
   withPage({}, async (page, base) => {
     const calls = [];

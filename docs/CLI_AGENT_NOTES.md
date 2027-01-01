@@ -16,15 +16,23 @@ Use **Settings → Connections → Background agents** from localhost, including
 |---|---|---|
 | Claude Code | Open the Claude authorization link. Paste the code if prompted. | `anima cli-agents login claude` |
 | Codex | Open the device page and enter the short code. Enable device login in ChatGPT if required. | `anima cli-agents login codex` |
-| Antigravity | Follow the Google link and paste the returned code. Some versions only have the interactive UI. | `anima cli-agents login agy` |
+| Antigravity | On macOS, select **Connect on Mac** and confirm the shared account. If prompted, follow the Google link and paste the returned code. Some versions only have the interactive UI. | `anima cli-agents login agy` |
 | Qwen Code | Choose Alibaba Cloud International or OpenAI, enter a model ID and key. | `anima cli-agents login qwen`, then `/auth` |
 | OpenCode | Choose OpenAI, Anthropic or OpenCode Go and supply that provider’s model ID and key. | `anima cli-agents login opencode` opens the provider menu. |
 
 Checks use CLI status or a read-only provider request. A successful key check does not guarantee model entitlement or remaining quota. Check a delegated task separately. Browser sign-in attempts expire after ten minutes. Leaving the dialog cancels a pending login. A failed replacement leaves the current account in place.
 
-Each home uses `agent-clis/<name>/` for its private runtime and profile. Existing PATH installations and host sign-ins remain available. New profiles use a private HOME and configuration directories. API keys saved in this form use Anima’s encrypted credential storage and go to the selected CLI via its environment. Vendor login sessions use the CLI’s own storage, which may include the OS keychain. Profiles share the same OS identity. Keep backups private.
+Each home uses `agent-clis/<name>/` for its private runtime and profile. Existing PATH installations and host sign-ins remain available. Installers, Qwen Code and OpenCode use a private HOME. API keys saved in this form use Anima’s encrypted credential storage and go to the selected CLI via its environment. Vendor login sessions use the CLI’s own storage, which may include the OS keychain. Profiles share the same OS identity. Keep backups private.
 
-**Disconnect** removes the home’s profile and stops new delegations to this agent until you sign in again or explicitly select **Use host profile**. To revoke access at the provider, use that provider’s account controls. To revoke delegation, clear the checkbox and save.
+### Accounts on a Mac
+
+New Antigravity, Claude Code and Codex sign-ins use the macOS user’s home directory so the CLI can find the default login keychain. If it is unavailable, check the login keychain of the user running Anima. Do not reset it. Older managed profiles keep their original directories until you reconnect them.
+
+- **Antigravity** checks the shared Mac session first. If you already signed in, you can reuse it without another Google prompt. Signing in or changing accounts on this Mac can affect other apps and homes running as the same user. For an independent account, use a separate macOS user.
+- **Claude Code** keeps its own `CLAUDE_CONFIG_DIR`. **Codex** uses a private `CODEX_HOME` and requests Keychain storage for login, status and task execution.
+- **Qwen Code and OpenCode** can use a provider key directly from Settings. For interactive sign-in, storage depends on the CLI version and provider.
+
+**Disconnect** removes the home’s profile and stops new delegations to this agent until you sign in again or explicitly select **Use host profile** where available. It leaves vendor Keychain entries and the Mac’s Antigravity session in place. To revoke access at the provider, use that provider’s account controls. To revoke delegation, clear the checkbox and save.
 
 ## Delegation examples
 

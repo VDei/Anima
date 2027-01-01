@@ -3008,6 +3008,7 @@
       if (agent.mode === "off" || agent.checked === false) return tr("Sign in", "Увійти");
       if (agent.checked) return tr("Signed in", "Вхід виконано");
       if (agent.mode === "key") return tr("Key saved", "Ключ збережено");
+      if (agent.shared_login && agent.mac_keychain) return tr("Mac session", "Сесія Mac");
       if (["native", "terminal"].includes(agent.mode)) return tr("Local profile", "Локальний профіль");
       return tr("Installed", "Встановлено");
     }
@@ -3255,6 +3256,13 @@
         tools: tr("The Google installer needs bash and curl.", "Для встановлення від Google потрібні bash і curl."),
         missing: tr("Install the CLI first.", "Спершу встанови CLI."),
         vault: tr("Check access to Anima’s key storage.", "Перевір доступ до сховища ключів Аніми."),
+        keychain: tr("Unlock the login keychain on the Mac running Anima and retry. Do not reset it.",
+          "Розблокуй в’язку ключів login на Mac, де працює Аніма, і спробуй знову. Не скидай її."),
+        reconnect: tr("Unlock the Mac login keychain and reconnect this account using Switch account.",
+          "Розблокуй в’язку ключів login на Mac і підключи акаунт повторно через «Змінити акаунт»."),
+        mac_consent: tr("Confirm using this Mac’s Antigravity account.", "Підтвердь використання акаунта Antigravity на цьому Mac."),
+        mac_unavailable: tr("Could not verify the Mac session. Check the network and Keychain access, then try again.",
+          "Не вдалося перевірити сесію Mac. Перевір мережу та доступ до в’язки ключів і повтори спробу."),
         manual: tr("This version needs interactive sign-in. Use the terminal option below.", "Ця версія потребує інтерактивного входу. Скористайся терміналом нижче."),
         signin_failed: tr("Sign-in failed. Try again or use the terminal.", "Вхід не вдався. Спробуй знову або через термінал."),
         invalid: tr("Check the provider, model and key or code.", "Перевір провайдера, модель і ключ або код."),
@@ -3354,7 +3362,11 @@
         action(tr("Retry removal", "Повторити видалення"), () => request("cleanup")));
       const managed = ["native", "key", "terminal"].includes(agent.mode);
       const disconnect = action(tr("Disconnect", "Від’єднати"), () => {
-        if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");
+        const prompt = agent.mac_keychain
+          ? tr("Disconnect from this home? The CLI’s Keychain entry will remain on the Mac.",
+            "Від’єднати від цього дому? Запис CLI у в’язці ключів залишиться на Mac.")
+          : tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?");
+        if (confirm(prompt)) request("disconnect");
       });
       const install = action(agent.private ? tr("Reinstall CLI", "Перевстановити CLI") :
         tr("Install for Anima", "Встановити для Аніми"), () => {
@@ -3398,6 +3410,15 @@
           note(tr("Checks the provider key, then saves it encrypted. Model access depends on your plan.",
             "Спочатку перевірю ключ провайдера, потім збережу його зашифрованим. Доступ до моделі залежить від тарифу.")),
           action(managed ? tr("Replace key", "Замінити ключ") : tr("Connect", "Підключити"), connect, "primary"));
+      } else if (agent.shared_login) {
+        setup.append(note(tr("Antigravity shares the Mac user’s session. To use a separate account, run Anima as another macOS user.",
+          "Antigravity використовує спільну сесію користувача Mac. Для окремого акаунта запусти Аніму від іншого користувача macOS.")),
+          action(tr("Connect on Mac", "Підключити на Mac"), () => {
+            if (confirm(tr("Use the Mac user’s Antigravity account? If signed out, signing in will also affect other apps and homes on this Mac.",
+              "Використати акаунт Antigravity користувача Mac? Якщо потрібен вхід, він також діятиме для інших застосунків і домів цього користувача."))) {
+              request("login", { confirm_mac_session: true });
+            }
+          }, "primary"));
       } else {
         setup.append(action(managed ? tr("Switch account", "Змінити акаунт") : tr("Sign in", "Увійти"), () => request("login"), "primary"));
       }
@@ -3405,7 +3426,7 @@
       if (agent.mode !== "off" && (agent.mode === "key" || !["qwen", "opencode"].includes(id)))
         row.append(action(tr("Check sign-in", "Перевірити вхід"), () => request("check")));
       if (managed) row.append(disconnect);
-      if (agent.mode === "off") row.append(action(tr("Use host profile", "Використати профіль комп’ютера"), () => request("host")));
+      if (agent.mode === "off" && !agent.shared_login) row.append(action(tr("Use host profile", "Використати профіль комп’ютера"), () => request("host")));
       setup.append(row);
       const advanced = el("details", { class: "connection-advanced" },
         el("summary", { text: tr("Terminal and installation", "Термінал і встановлення") }));
