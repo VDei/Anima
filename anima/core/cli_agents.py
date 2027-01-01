@@ -31,7 +31,6 @@ from ..config import Config
 from ..store import Store, utc_now
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.documents import write_private_bytes
-from ..tools.mcp_client import _SAFE_BASE_ENV_KEYS
 from ..tools.server import _family, _signal
 from ..tools.web import redact_known_secrets
 from . import agent_profiles
@@ -132,13 +131,7 @@ def _environment(config: Any, mark: str, agent: str = "") -> dict[str, str]:
     """HOME lets the CLI find its own sign-in. Of the keys of the home it gets only those that the creator names."""
     if agent and (private := agent_profiles.managed_env(config.home, agent)) is not None:
         return {**private, _MARK: mark}
-    env = {key: os.environ[key] for key in _SAFE_BASE_ENV_KEYS if key in os.environ}
-    for name in map(str, config.cli_agents_env):
-        if name in {"ANIMA_AGENT_KEY_NAME", "ANIMA_AGENT_MODEL"}:
-            continue
-        if value := config._lookup_env_or_dotenv(name):
-            env[name] = value
-    return {**env, "TERM": "dumb", "NO_COLOR": "1", _MARK: mark}
+    return {**agent_profiles.host_env(config), _MARK: mark}
 
 
 def _files_to_copy(room: BeingRoom, names: list[str]) -> Iterator[tuple[Path, Path]]:

@@ -652,9 +652,17 @@ def test_google_workspace_batch_partial_probe_failure_and_cancel(catalog, monkey
         return [{"name": "lookup"}]
 
     monkeypatch.setattr(catalog.world.mcp, "probe", partial_probe)
-    saved = catalog.finish(launch["ticket"], False, ORIGIN)
-    assert [row["service"] for row in saved["installed"]] == ["google-gmail", "google-calendar"]
-    assert saved["failed"] == ["google-tasks"]
+    retry = catalog.finish(launch["ticket"], False, ORIGIN)
+    assert retry == {"retry": ["google-gmail", "google-calendar"], "failed": ["google-tasks"]}
+    assert catalog.finish(launch["ticket"], False, ORIGIN, resume=True) == retry
+    assert not catalog.overview()["connected"] and not catalog.world.store.query("SELECT * FROM mcp_access")
+    reduced = start(catalog, "google-workspace", services=retry["retry"], client_id="web-client", client_secret="app-secret")
+    params = parse_qs(urlsplit(reduced["authorize"]).query)
+    assert "tasks.readonly" not in params["scope"][0]
+    assert catalog.callback("google", {"state": params["state"], "code": ["reduced"]})
+    saved = catalog.finish(reduced["ticket"], False, ORIGIN)
+    assert [row["service"] for row in saved["installed"]] == retry["retry"]
+    assert saved["failed"] == []
     assert len(catalog.overview()["connected"]) == 2
 
     # If all fail probe, raise probe and save nothing.
@@ -680,3 +688,63 @@ def test_google_workspace_batch_partial_probe_failure_and_cancel(catalog, monkey
     with pytest.raises(CatalogError, match="expired"):
         catalog.finish(launch3["ticket"], False, ORIGIN)
     assert len(catalog.overview()["connected"]) == 2 and not catalog.pending
+
+
+def workspace_pair(catalog, monkeypatch):
+    fetch = Mock(return_value={"access_token": "pair-access", "refresh_token": "pair-refresh", "expires_in": 5})
+    monkeypatch.setattr(mcp_access, "fetch_json", fetch)
+    launch = start(catalog, "google-workspace", services=["google-gmail", "google-calendar"],
+                   client_id="app", client_secret="sample-client-secret")
+    params = parse_qs(urlsplit(launch["authorize"]).query)
+    assert catalog.callback("google", {"state": params["state"], "code": ["once"]})
+    pair = catalog.finish(launch["ticket"], False, ORIGIN)
+    assert len({row["grant_owner"] for row in pair["connected"]}) == 1
+    return pair, fetch
+
+
+def test_google_group_uses_one_encrypted_grant_and_rotates_together(catalog, monkeypatch, service):
+    pair, fetch = workspace_pair(catalog, monkeypatch)
+    store, mcp = catalog.world.store, catalog.world.mcp
+    rows = store.query("SELECT * FROM mcp_access ORDER BY server_id")
+    assert len(rows) == 2 and sum(bool(row["shared_grant"]) for row in rows) == 1
+    for row in rows:
+        assert "pair-refresh" not in str(row) and "sample-client-secret" not in str(row)
+        binding = mcp_access._unlock(mcp.get_server(row["server_id"]), row["sealed"])
+        assert "token" not in binding and "refresh" not in binding
+    first, second = [mcp.get_server(sid) for sid in pair["ids"]]
+    fetch.side_effect = [{"access_token": "replacement", "refresh_token": "fresh", "expires_in": 5},
+                         {"access_token": "last", "expires_in": 3600}]
+    assert mcp_access.headers_for(store, second)[1] == ["replacement"]
+    assert mcp_access.headers_for(store, first)[1] == ["last"]
+    assert mcp_access.headers_for(store, second)[1] == ["last"]
+    assert [c.kwargs["form"]["refresh_token"] for c in fetch.call_args_list[1:]] == ["pair-refresh", "fresh"]
+    assert [row["generation"] for row in store.query("SELECT generation FROM mcp_access")] == [2, 2]
+    with pytest.raises(RuntimeError):
+        mcp_access.headers_for(store, {**second, "url": first["url"]})
+
+
+@pytest.mark.parametrize("member", [0, 1])
+@pytest.mark.parametrize("action", ["remove", "replace"])
+def test_google_group_membership_change_requires_fresh_consent(catalog, monkeypatch, service, member, action):
+    pair, fetch = workspace_pair(catalog, monkeypatch)
+    store, mcp = catalog.world.store, catalog.world.mcp
+    sid, sibling = pair["ids"][member], pair["ids"][1 - member]
+    old = mcp.get_server(sibling)
+    if action == "remove":
+        assert mcp.remove_server(sid)
+    else:
+        launch = start(catalog, pair["installed"][member]["service"], replace_id=sid, revision=1)
+        params = parse_qs(urlsplit(launch["authorize"]).query)
+        assert len(params["scope"][0].split()) == 1
+        assert catalog.callback("google", {"state": params["state"], "code": ["other"]})
+        fetch.return_value = {"access_token": "solo"}
+        assert catalog.finish(launch["ticket"], False, ORIGIN)["id"] == sid
+        assert mcp_access.headers_for(store, mcp.get_server(sid))[1] == ["solo"]
+    assert not store.query("SELECT 1 FROM mcp_access WHERE grant_owner IS NOT NULL OR shared_grant IS NOT NULL")
+    assert store.query_one("SELECT needs_login FROM mcp_access WHERE server_id=?", (sibling,))["needs_login"]
+    with pytest.raises(RuntimeError):
+        mcp_access.headers_for(store, old)
+    with pytest.raises(RuntimeError, match="Reconnect"):
+        mcp_access.headers_for(store, mcp.get_server(sibling))
+    assert mcp_access.google_client(store, sibling)["client_id"] == "app"
+    assert not mcp_access.previous_options(store, mcp.get_server(sibling))["scope"]

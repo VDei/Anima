@@ -374,6 +374,8 @@ def test_doctor_begins_no_new_life_in_the_place_of_a_lost_database(home, left, c
     for name in ("status", "run"):
         with pytest.raises(SystemExit, match="missing or empty.*anima doctor"):
             command(home, name)
+    with pytest.raises(SystemExit, match="missing or empty.*anima doctor"):
+        command(home, "cli-agents", "login", "codex")
     assert db.exists() == (left is not None) and not (left is not None and db.stat().st_size)
     copy.unlink()  # without a copy it is simply a new home
     with patch.object(ModelRouter, "discover_local_models", return_value=[]):

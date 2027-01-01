@@ -298,3 +298,91 @@ def test_auth_prompts_are_provider_specific():
     assert not agent_setup._prompt("codex", "https://auth.openai.com/other\nABCD-12345")
     prompt = agent_setup._prompt("codex", "\033[1mhttps://auth.openai.com/codex/device\033[0m\n   VV77-RJ2T\n")
     assert prompt == {"url": "https://auth.openai.com/codex/device", "device": "VV77-RJ2T"}
+
+
+def test_host_check_and_task_share_the_selected_profile(home, setup, tmp_path, monkeypatch):
+    picked = str(tmp_path / "chosen")
+    monkeypatch.setenv("CODEX_HOME", picked)
+    home.config.mutate(lambda c: setattr(c, "cli_agents_env", ["CODEX_HOME"]))
+    executable(tmp_path / "bin/codex", f"""
+assert "OPENAI_API_KEY" not in os.environ
+if os.getenv("CODEX_HOME") != {picked!r}: sys.exit(1)
+print("selected")
+""")
+    assert perform(setup, "codex", "check") == "verified"
+    task, folder = started(home)
+    assert settled(home, task)["status"] == "done"
+    assert (folder / "answer.txt").read_text().strip() == "selected"
+
+
+def test_recheck_remembers_signed_out_until_login_is_confirmed(setup, tmp_path):
+    folder = profiles.root(setup.home, "codex", create=True)
+    profile = folder / ("profile-" + "a" * 32)
+    profile.mkdir()
+    profiles.publish(setup.world.store, setup.home, "codex", {"mode": "native", "profile": profile.name})
+    executable(tmp_path / "bin/codex", 'sys.exit(0 if Path("session").exists() else 1)')
+    assert perform(setup, "codex", "check") == "signed_out"
+    assert connections.overview(setup.world.config)["agents"]["codex"]["checked"] is False
+    (profile / "session").touch()
+    assert perform(setup, "codex", "check") == "verified"
+    assert connections.overview(setup.world.config)["agents"]["codex"]["checked"] is None
+    assert not (profile / ".signed-out").exists()
+
+
+def test_repair_keeps_profile_and_publishes_only_a_working_install(setup, tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_setup, "_check_key", lambda *_: "verified")
+    host = tmp_path / "bin/qwen"
+    executable(host, "")
+    assert perform(setup, "qwen", "login", provider="openai", key="sample-key", model="model") == "verified"
+    folder = profiles.root(setup.home, "qwen")
+    runtime = folder / "runtime"
+    runtime.mkdir()
+    (runtime / "old").touch()
+    assert not profiles.describe(setup.home, "qwen")["installed"]
+    executable(tmp_path / "bin/node", "")
+    executable(tmp_path / "bin/npm", "sys.exit(1)")
+    assert perform(setup, "qwen", "repair") == "install_failed"
+    assert (runtime / "old").exists()
+    executable(tmp_path / "bin/npm", """
+target = Path("node_modules/.bin/qwen")
+target.parent.mkdir(parents=True)
+target.write_text("#!/bin/sh\\nexit 0\\n")
+target.chmod(0o700)
+""")
+    assert perform(setup, "qwen", "install") == "installed"
+    assert profiles.program(setup.home, "qwen") == str(profiles.binary(runtime, "qwen"))
+    assert not (runtime / "old").exists()
+    assert not list(folder.glob(".previous-*"))
+    assert perform(setup, "qwen", "check") == "verified"
+    host.unlink()
+    profiles.binary(runtime, "qwen").unlink()
+    assert perform(setup, "qwen", "disconnect") == "off"
+    assert not list((folder / ".credentials").glob("*.bin"))
+
+
+@pytest.mark.parametrize("mode", ["off", "host"])
+def test_profile_metadata_is_only_valid_for_managed_accounts(mode, setup):
+    folder = profiles.root(setup.home, "codex", create=True)
+    spare = folder / ("profile-" + "b" * 32)
+    spare.mkdir()
+    (folder / profiles.ACCOUNT).write_text(json.dumps({"mode": mode, "profile": spare.name}))
+    with pytest.raises(ValueError):
+        profiles.publish(setup.world.store, setup.home, "codex", {"mode": "off"})
+    assert spare.is_dir()
+
+
+def test_cancelled_task_keeps_its_profile_until_settled(home, setup):
+    folder = profiles.root(setup.home, "codex", create=True)
+    profile = folder / ("profile-" + "c" * 32)
+    profile.mkdir()
+    profiles.publish(home.store, setup.home, "codex", {"mode": "terminal", "profile": profile.name})
+    with home.store.tx() as c:
+        sid = c.execute("INSERT INTO background_tasks(being_id,goal,mode,model,status,started_at) "
+                        "VALUES ('primary','sample','cli','codex','cancelled','now')").lastrowid
+        home.store.kv_set(f"cli_agent:{sid}", {"folder": "sample"})
+    assert perform(setup, "codex", "disconnect") == "active_task"
+    assert profile.exists()
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{sid}",))
+    assert perform(setup, "codex", "disconnect") == "off"
+    assert not profile.exists()

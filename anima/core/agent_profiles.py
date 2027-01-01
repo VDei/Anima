@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,8 @@ def account(home: Path, name: str, *, unlock: bool = False) -> dict:
     info = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(info, dict) or info.get("mode") not in ("native", "key", "terminal", "off", "host"):
         raise ValueError("Invalid agent account")
+    if info["mode"] in ("off", "host") and "profile" in info:
+        raise ValueError("Unexpected profile")
     if info["mode"] in ("native", "key", "terminal"):
         if not re.fullmatch(r"profile-[0-9a-f]{32}", str(info.get("profile"))):
             raise ValueError("Invalid profile")
@@ -88,12 +91,26 @@ def account(home: Path, name: str, *, unlock: bool = False) -> dict:
 def describe(home: Path, name: str) -> dict:
     try:
         info = account(home, name)
-        private = (root(home, name) / "runtime").exists()
+        folder = root(home, name)
+        private = os.path.lexists(folder / "runtime")
+        profile = folder / info["profile"] if "profile" in info else None
+        signed_out = profile and (profile.is_symlink() or not profile.is_dir() or (profile / ".signed-out").exists())
         return {"installed": bool(program(home, name)), "private": private, "mode": info["mode"],
+                "checked": False if signed_out else None,
                 "package": PACKAGES[name], "provider": info.get("provider"), "model": info.get("model"),
                 "supported": os.name != "nt"}
     except (OSError, ValueError, TypeError):
         return {"installed": False, "mode": "error", "supported": False}
+
+
+def host_env(config: Any) -> dict[str, str]:
+    env = {key: os.environ[key] for key in _SAFE_BASE_ENV_KEYS if key in os.environ}
+    for name in map(str, config.cli_agents_env):
+        if name in {"ANIMA_AGENT_KEY_NAME", "ANIMA_AGENT_MODEL"}:
+            continue
+        if value := config._lookup_env_or_dotenv(name):
+            env[name] = value
+    return {**env, "TERM": "dumb", "NO_COLOR": "1"}
 
 
 def clean_env() -> dict[str, str]:
@@ -143,28 +160,37 @@ def managed_env(home: Path, name: str) -> dict[str, str] | None:
     return env
 
 
-
 class ActiveTask(Exception):
     pass
+
+
+def require_idle(c: Any, name: str) -> None:
+    # Cancellation changes the status before the keeper stops and releases its profile.
+    if c.execute("SELECT 1 FROM background_tasks t WHERE t.mode='cli' AND t.model=? "
+                 "AND (t.status IN ('queued','running') OR EXISTS "
+                 "(SELECT 1 FROM kv WHERE key='cli_agent:' || t.id)) LIMIT 1", (name,)).fetchone():
+        raise ActiveTask()
 
 
 def publish(store: Any, home: Path, name: str, info: dict) -> None:
     """Use the task admission lock so a running CLI never loses its profile."""
     folder = root(home, name, create=True)
     with store.tx() as c:
-        if c.execute("SELECT 1 FROM background_tasks WHERE mode='cli' AND model=? AND status IN ('queued','running')",
-                     (name,)).fetchone():
-            raise ActiveTask()
+        require_idle(c, name)
         old = account(home, name)
         credentials.write_document(folder / ACCOUNT, info)
-    if old.get("profile") and old["profile"] != info.get("profile"):
-        shutil.rmtree(folder / old["profile"], ignore_errors=True)
+    retired = old.get("profile")
+    if retired and retired != info.get("profile") and re.fullmatch(r"profile-[0-9a-f]{32}", retired):
+        path = folder / retired
+        if not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
 
 
-def terminal_login(config: Any, name: str) -> int:
+def terminal_login(config: Any, name: str, *, check_home: Callable[[], None]) -> int:
     """For vendor versions that require an interactive TTY or provider chooser."""
     from ..store import Store
 
+    check_home()
     exe = program(config.home, name)
     if not exe:
         raise SystemExit("Install this CLI in Settings first.")
@@ -179,6 +205,7 @@ def terminal_login(config: Any, name: str) -> int:
             return 1
         if input("Use this signed-in profile for this home? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
+        check_home()  # The database may have changed during interactive sign-in.
         store = Store(config.db_path)
         try:
             publish(store, config.home, name, {"mode": "terminal", "profile": folder.name})

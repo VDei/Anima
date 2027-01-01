@@ -110,11 +110,11 @@ def _run(job: Job, args: list[str], cwd: Path, env: dict, timeout: int, *, login
                     os.killpg(proc.pid, signal.SIGKILL)
 
 
-def _install(job: Job, root: Path) -> None:
+def _install(job: Job, root: Path, store: Any) -> None:
     name = job.name
     target = root / "runtime"
-    if os.path.lexists(target):
-        raise SetupError("installed")
+    if job.action == "install" and os.path.lexists(target) and profiles.program(root.parent.parent, name):
+        return
     stage = Path(tempfile.mkdtemp(prefix=".install-", dir=root))
     try:
         env = profiles.profile_env(name, stage)
@@ -143,9 +143,27 @@ def _install(job: Job, root: Path) -> None:
             raise SetupError("install_failed")
         if _run(job, [str(binary), "--version"], stage, env, 20)[0]:
             raise SetupError("install_failed")
-        job.guard()
-        # Publish only a fully installed runtime, on the same filesystem.
-        stage.rename(target)
+        # No tasks may start or lose their executable during a repair.
+        previous = root / (".previous-" + uuid.uuid4().hex)
+        with store.tx() as c:
+            profiles.require_idle(c, name)
+            job.guard()
+            if os.path.lexists(target):
+                target.rename(previous)
+            try:
+                stage.rename(target)
+                if not profiles.program(root.parent.parent, name):
+                    raise SetupError("install_failed")
+            except BaseException:
+                if target.exists():
+                    target.rename(stage)
+                if os.path.lexists(previous):
+                    previous.rename(target)
+                raise
+        if previous.is_symlink() or previous.is_file():
+            previous.unlink(missing_ok=True)
+        elif previous.exists():
+            shutil.rmtree(previous, ignore_errors=True)
     finally:
         if stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
@@ -206,8 +224,8 @@ class AgentSetup:
     def _operate(self, job: Job, data: dict) -> str:
         name, action = job.name, job.action
         folder = profiles.root(self.home, name, create=True)
-        if action == "install":
-            _install(job, folder)
+        if action in ("install", "repair"):
+            _install(job, folder, self.world.store)
             return "installed"
         if action in ("disconnect", "host"):
             self._publish(job, {"mode": "off" if action == "disconnect" else "host"})
@@ -223,12 +241,28 @@ class AgentSetup:
                 return "signed_out"
             if info["mode"] == "terminal" and name not in profiles.NATIVE:
                 return "manual"
+            if not info.get("profile"):
+                self.world.config.refresh()
+                return _check_native(job, program, folder, profiles.host_env(self.world.config))
+            cwd = folder / info["profile"]
+            env = profiles.profile_env(name, cwd)
             if info["mode"] == "key":
-                _verify_key(info["provider"], info["key"])
-                return "verified"
-            cwd = folder / info["profile"] if info.get("profile") else folder
-            env = profiles.profile_env(name, cwd) if info.get("profile") else profiles.clean_env()
-            return _check_native(job, program, cwd, env)
+                try:
+                    _verify_key(info["provider"], info["key"])
+                    result = "verified"
+                except SetupError as exc:
+                    if str(exc) != "rejected":
+                        raise
+                    result = "rejected"
+            else:
+                result = _check_native(job, program, cwd, env)
+            job.guard()
+            marker = cwd / ".signed-out"
+            if result == "verified":
+                marker.unlink(missing_ok=True)
+            elif result in ("signed_out", "rejected") and not os.path.lexists(marker):
+                marker.touch(mode=0o600, exist_ok=False)
+            return result
         profile = folder / ("profile-" + uuid.uuid4().hex)
         profile.mkdir(mode=0o700)
         try:
@@ -262,10 +296,12 @@ class AgentSetup:
             result = self._operate(job, data)
         except SetupError as exc:
             result = str(exc)
+        except profiles.ActiveTask:
+            result = "active_task"
         except credentials.StorageError:
             result = "vault"
         except Exception:
-            result = "install_failed" if job.action == "install" else "unavailable"
+            result = "install_failed" if job.action in ("install", "repair") else "unavailable"
         with self.lock:
             job.code = ""
             job.prompt = {}
@@ -279,7 +315,7 @@ class AgentSetup:
             job = self.jobs.get(name)
             if self.closed:
                 raise SetupError("expired")
-            if action in ("install", "login", "check", "disconnect", "host"):
+            if action in ("install", "repair", "login", "check", "disconnect", "host"):
                 if job and not job.result:
                     raise SetupError("busy")
                 job = Job(name, action)

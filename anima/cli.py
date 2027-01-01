@@ -61,12 +61,16 @@ def _need_home(cfg: Config, existing: bool | None = None) -> None:
                          "missing now. `anima init` begins a new home.")
 
 
-def _world(args: argparse.Namespace, *, existing: bool | None = None) -> World:
-    cfg = Config.load(args.home)
+def _check_database(cfg: Config, existing: bool | None = None) -> None:
     _need_home(cfg, existing)
     if _is_lost(cfg):
         raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
                          f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
+
+
+def _world(args: argparse.Namespace, *, existing: bool | None = None) -> World:
+    cfg = Config.load(args.home)
+    _check_database(cfg, existing)
     return World(cfg)
 
 
@@ -650,8 +654,7 @@ def cmd_cli_agents(args: argparse.Namespace) -> int:
         from .core.agent_profiles import terminal_login
         if not args.name or os.name == "nt":
             raise SystemExit("Choose an agent CLI on macOS, Linux or Termux.")
-        _need_home(cfg, True)
-        return terminal_login(cfg, args.name)
+        return terminal_login(cfg, args.name, check_home=lambda: _check_database(cfg, True))
     if args.action in ("allow", "deny"):
         if not args.name:
             print(f"Name one of: {', '.join(AGENTS)}.", file=sys.stderr)

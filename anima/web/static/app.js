@@ -3006,9 +3006,9 @@
       const agent = connectionInfo.agents[id] || {};
       if (!agent.installed) return tr("Not installed", "Не встановлено");
       if (agent.mode === "off" || agent.checked === false) return tr("Sign in", "Увійти");
-      if (agent.checked || agent.mode === "native") return tr("Signed in", "Вхід виконано");
+      if (agent.checked) return tr("Signed in", "Вхід виконано");
       if (agent.mode === "key") return tr("Key saved", "Ключ збережено");
-      if (agent.mode === "terminal") return tr("Local profile", "Локальний профіль");
+      if (["native", "terminal"].includes(agent.mode)) return tr("Local profile", "Локальний профіль");
       return tr("Installed", "Встановлено");
     }
     if (id === "mcp") return String(homeState.mcp_servers?.length || 0);
@@ -3033,6 +3033,7 @@
         if (onlyConnected && !s.link && !hasBundleLink && !["external", "saved"].includes(connectionInfo.sources[s.id]) &&
             !(s.id === "chatgpt" && homeState?.chatgpt?.connected) &&
             !(s.id === "calendar" && status) && !(s.command && connectionInfo.agents[s.id]?.installed &&
+              connectionInfo.agents[s.id].checked !== false &&
               (connectionInfo.agents[s.id].checked || ["native", "key", "terminal"].includes(connectionInfo.agents[s.id].mode) ||
                (connectionInfo.agents[s.id].mode !== "off" && cliList().includes(s.id))))) continue;
         group.append(el("button", { type: "button", class: "connection-row", "data-service": s.id,
@@ -3296,10 +3297,10 @@
         busy = true;
         cancelling = false;
         for (const control of setup.querySelectorAll("button, input, select")) control.disabled = true;
-        cancel.hidden = !["install", "login"].includes(operation);
+        cancel.hidden = !["install", "repair", "login"].includes(operation);
         cancel.disabled = false;
         status.classList.remove("ok");
-        status.textContent = operation === "install" ? tr("Installing…", "Встановлюю…") :
+        status.textContent = ["install", "repair"].includes(operation) ? tr("Installing…", "Встановлюю…") :
           operation === "login" ? tr("Connecting…", "Підключаю…") : tr("Checking…", "Перевіряю…");
       }
       let data;
@@ -3345,13 +3346,18 @@
         return;
       }
       const managed = ["native", "key", "terminal"].includes(agent.mode);
-      const install = action(tr("Install for Anima", "Встановити для Аніми"), () => {
+      const disconnect = action(tr("Disconnect", "Від’єднати"), () => {
+        if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");
+      });
+      const install = action(agent.private ? tr("Reinstall CLI", "Перевстановити CLI") :
+        tr("Install for Anima", "Встановити для Аніми"), () => {
         if (confirm(tr("Install and run this CLI for this home from ", "Встановити й запустити CLI для цього дому з ") +
-          agent.package + "?")) request("install");
+          agent.package + "?")) request(agent.private ? "repair" : "install");
       }, agent.installed ? "ghost" : "primary");
       if (!agent.installed) {
         setup.append(note(tr("Install the CLI in this home’s private directory.", "Встанови CLI в окремий каталог цього дому.")),
           install, action(tr("Check again", "Перевірити ще раз"), () => request("check")));
+        if (managed) setup.append(disconnect);
         return;
       }
       setup.append(note(agent.private ? tr("CLI installed for this home", "CLI встановлено для цього дому") :
@@ -3391,9 +3397,7 @@
       const row = el("div", { class: "row" });
       if (agent.mode !== "off" && (agent.mode === "key" || !["qwen", "opencode"].includes(id)))
         row.append(action(tr("Check sign-in", "Перевірити вхід"), () => request("check")));
-      if (managed) row.append(action(tr("Disconnect", "Від’єднати"), () => {
-        if (confirm(tr("Remove this home’s local sign-in?", "Видалити локальний вхід цього дому?"))) request("disconnect");
-      }));
+      if (managed) row.append(disconnect);
       if (agent.mode === "off") row.append(action(tr("Use host profile", "Використати профіль комп’ютера"), () => request("host")));
       setup.append(row);
       const advanced = el("details", { class: "connection-advanced" },
@@ -3403,7 +3407,7 @@
         "Виконай від користувача цього дому. Для іншої папки додай --home перед cli-agents.")),
         el("div", { class: "row" }, el("code", { text: command }),
         action(tr("Copy", "Копіювати"), () => copyText(command).catch(() => {}))));
-      if (!agent.private) advanced.append(install);
+      advanced.append(install);
       setup.append(advanced);
     }
     cancel.hidden = true;
@@ -3567,12 +3571,20 @@
         const meta = row ? (residents.join(", ") || tr("All residents", "Усі мешканці")) + " · "
           + t("mcp_tools").replace("#", row.tools_cache?.length || 0) : item.url;
         const itemResult = el("div", { class: "connection-result", role: "status" });
+        const sharedWith = item.link.grant_owner ? connected.filter(other =>
+          other !== item && other.link.grant_owner === item.link.grant_owner).map(other => other.name) : [];
+        const groupWarning = () => note(tr(
+          "This changes the shared sign-in. Sign in again to keep using ",
+          "Спільний вхід зміниться. Щоб далі користуватися цими сервісами, увійди в них знову — "
+        ) + sharedWith.join(", ") + ".");
         const reauth = action(tr("Sign in again", "Увійти знову"), () => {
           box.cleanup?.();
           box.replaceChildren();
           const backToBundle = action(tr("‹ Google Workspace", "‹ Google Workspace"), () => googleWorkspaceFields(box, bundle));
           const subBox = el("div", { class: "catalog-form" });
-          box.append(backToBundle, el("strong", { text: item.name }), subBox);
+          box.append(backToBundle, el("strong", { text: item.name }));
+          if (sharedWith.length) box.append(groupWarning());
+          box.append(subBox);
           catalogFields(subBox, { ...item, target: item.link, link: null, sub: authLabel("google") });
           box.cleanup = () => subBox.cleanup?.();
           $("connections-pane").scrollTop = 0;
@@ -3597,6 +3609,7 @@
           }, "danger");
           itemResult.replaceChildren(note(tr("Remove local access now? To revoke the grant, also remove Anima in Google.",
             "Видалити локальний доступ зараз? Щоб відкликати дозвіл, також видали Аніму в налаштуваннях Google.")),
+            ...(sharedWith.length ? [groupWarning()] : []),
             el("div", { class: "row" }, confirmBtn, action(tr("Cancel", "Скасувати"), () => {
               itemResult.replaceChildren(); remove.hidden = false;
             })));
@@ -3647,8 +3660,8 @@
           tr("Choose Google services to connect in one sign-in", "Обери сервіси Google для підключення одним входом") }),
         toggleAll),
       picker,
-      note(tr("All selected services are authorized in one Google sign-in (read-only). Pick only what you need to keep the model's context lean.",
-        "Усі вибрані сервіси підключаться за один вхід у Google (лише читання). Обирай лише потрібні, щоб не перевантажувати контекст моделі.")));
+      note(tr("Selected services share one read-only sign-in. Connect them individually if you want to manage their access separately.",
+        "Вибрані сервіси матимуть спільний вхід лише для читання. Для незалежного керування доступом підключай їх по одному.")));
 
     const resident = el("select", { id: "catalog-resident" });
     for (const b of homeState.beings) resident.append(el("option", { value: b.id, text: b.name }));
@@ -3724,6 +3737,17 @@
       ticket = null;
       popup?.close();
       popup = null;
+      if (reply.retry) {
+        for (const cb of checkboxes) cb.checked = reply.retry.includes(cb.value);
+        syncSelection();
+        form.hidden = footer.hidden = false;
+        connect.disabled = false;
+        result.textContent = tr("Could not verify ", "Не вдалося перевірити ") + reply.failed.map(labelFor).join(", ")
+          + tr(". Nothing saved. Sign in again for the remaining selection.",
+            ". Нічого не збережено. Увійди знову для решти вибраних сервісів.");
+        result.scrollIntoView({ block: "nearest" });
+        return;
+      }
       file.value = "";
       loadState().catch(() => {});
       if (!box.isConnected) { refreshCatalog(); return; }
@@ -3737,11 +3761,6 @@
         tr("Connected: ", "Підключено: ") + installedNames.join(", ") :
         tr("Connected", "Підключено")) + " · " + t("mcp_tools").replace("#", reply.count);
       const children = [el("strong", { text: summaryText })];
-      if (reply.failed?.length) {
-        children.push(note(tr("Could not connect: ", "Не вдалося підключити: ")
-          + reply.failed.map(labelFor).join(", ")
-          + tr(" — check that these APIs are enabled in Google Cloud.", " — перевір, чи увімкнено ці API у Google Cloud.")));
-      }
       children.push(el("div", { class: "row" },
         action(tr("Manage tools", "Керувати інструментами"), advanced),
         action(tr("Google Workspace", "Сервіси Google"), () => googleWorkspaceFields(box, bundle))));

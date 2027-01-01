@@ -122,7 +122,7 @@ class Catalog:
         entries = self.world.store.query(
             "SELECT COALESCE(a.service, 'legacy') AS service, s.id, s.name, s.url, s.enabled, "
             "s.last_error != '' OR COALESCE(a.needs_login,0) AS trouble, a.needs_login, "
-            "COALESCE(a.revision,0) AS revision, a.method, "
+            "COALESCE(a.revision,0) AS revision, a.method, a.grant_owner, "
             "(s.allow_private=0 AND s.env_keys='[]' AND s.headers='{}') AS editable "
             "FROM mcp_servers s LEFT JOIN mcp_access a ON a.server_id=s.id "
             "WHERE s.transport='http' ORDER BY s.name")
@@ -277,7 +277,7 @@ class Catalog:
             self._check(spec)
             if "_replace" in spec:
                 server = self._replacement(*spec["_replace"])
-                self.world.mcp.clear_confirmations(server["id"])
+                self.world.mcp.release_access(server["id"])
             else:
                 server = self.world.mcp.add_server(**spec, resolve_dns=False)
             try:
@@ -288,10 +288,11 @@ class Catalog:
             self.world.mcp._note(server, tools, "")
             return {"id": server["id"], "count": len(tools), **self.overview()}
 
-    def install_batch(self, items: list[tuple[str, dict, list]], auth: dict, failed: list[str] | None = None) -> dict:
+    def install_batch(self, items: list[tuple[str, dict, list]], auth: dict) -> dict:
         if not items:
             raise CatalogError("empty")
         installed: list[dict] = []
+        grant_owner = None
         total = 0
         with self.world.store.tx():
             for service, spec, tools in items:
@@ -300,7 +301,9 @@ class Catalog:
                 self._check(spec)
                 server = self.world.mcp.add_server(**spec, resolve_dns=False)
                 try:
-                    access.save(self.world.store, server, service, auth)
+                    if len(items) > 1 and grant_owner is None:
+                        grant_owner = server["id"]
+                    access.save(self.world.store, server, service, auth, grant_owner=grant_owner)
                 except Exception:
                     raise CatalogError("storage") from None
                 server = self.world.mcp.get_server(server["id"])
@@ -308,7 +311,7 @@ class Catalog:
                 installed.append({"id": server["id"], "service": service, "count": len(tools)})
                 total += len(tools)
         return {"id": installed[0]["id"], "ids": [row["id"] for row in installed],
-                "installed": installed, "failed": list(failed or []), "count": total, **self.overview()}
+                "installed": installed, "failed": [], "count": total, **self.overview()}
 
     def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *,
                   hints: dict | None = None, batch: list[tuple[str, dict]] | None = None) -> dict:
@@ -398,6 +401,8 @@ class Catalog:
                 _, owner, kind, payload = self.completed[ticket]
                 if owner != origin:
                     raise CatalogError("expired")
+                if kind == "retry":
+                    return payload
                 state = self.overview()
                 if kind == "batch":
                     records, failed, total = payload
@@ -460,8 +465,15 @@ class Catalog:
                     self._expire()
                     if not self.pending.get(ticket):
                         raise CatalogError("expired")
+                    if failed:
+                        # Only a new Google consent can narrow a grant. Keep no tokens for this attempt.
+                        retry = {"retry": [service for service, _, _ in ready], "failed": failed}
+                        if len(self.completed) >= 128:
+                            self.completed.pop(next(iter(self.completed)))
+                        self.completed[ticket] = (time.monotonic() + 180, origin, "retry", retry)
+                        return retry
                     item["committing"] = True
-                response = self.install_batch(ready, auth, failed=failed)
+                response = self.install_batch(ready, auth)
                 revisions = {row["id"]: row["revision"] for row in response["connected"]}
                 records = [{**rec, "revision": revisions[rec["id"]]} for rec in response["installed"]]
                 with self.lock:

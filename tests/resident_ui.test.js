@@ -2753,3 +2753,61 @@ test("Google Workspace connects multiple selected services in one sign-in", () =
   const summary = await page.textContent(".connection-result.ok");
   assert.ok(summary.includes("Gmail") && summary.includes("Google Calendar"));
 }));
+
+test("agent settings can disconnect without an executable and distinguish saved profiles from a live session", () =>
+  withPage({}, async (page, base) => {
+    const agents = {
+      qwen: { installed: false, private: true, mode: "key", package: "@qwen-code/qwen-code" },
+      codex: { installed: true, mode: "native", checked: false },
+    };
+    await smallHome(page, base, { state: { ui_language: "en" },
+      others: { "/api/connections": { sources: {}, checks: [], agents } } });
+    const calls = [];
+    await page.route(base + "/api/connections/agents", route => {
+      calls.push(route.request().postDataJSON().action);
+      return route.fulfill({ json: { result: "off", agent: { ...agents.qwen, mode: "off" } } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="codex"]');
+    assert.equal(await page.textContent("#service-status"), "Sign in");
+    await page.click("#connections-back");
+    await page.click('[data-service="qwen"]');
+    assert.ok(await page.locator(".agent-setup button", { hasText: "Reinstall CLI" }).isVisible());
+    page.once("dialog", dialog => dialog.accept());
+    const disconnect = page.locator(".agent-setup button", { hasText: "Disconnect" });
+    await disconnect.click();
+    await disconnect.waitFor({ state: "detached" });
+    assert.deepEqual(calls, ["disconnect"]);
+  }));
+
+test("Google Workspace asks for confirmation again when the selection changes", () =>
+  withPage({}, async (page, base) => {
+    const catalog = ["gmail", "calendar", "tasks"].map(name => ({
+      id: "google-" + name, name, auth: "google", url: "https://" + name + "mcp.googleapis.com/mcp/v1",
+    }));
+    const connected = [{ id: 8, service: catalog[0].id, url: catalog[0].url, enabled: 1, method: "oauth" }];
+    await page.addInitScript(() => { window.open = () => null; });
+    await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+      others: { "/api/connections": { catalog, connected, sources: {}, checks: [], agents: {} } } });
+    const requests = [];
+    await page.route(base + "/api/connections/catalog/connect", route => {
+      requests.push(route.request().postDataJSON().services);
+      return route.fulfill({ json: { ticket: "retry-" + requests.length, authorize: "https://accounts.google.com/o/oauth2/v2/auth" } });
+    });
+    await page.route(base + "/api/connections/catalog/finish", route => route.fulfill({
+      json: { retry: ["google-calendar"], failed: ["google-tasks"] },
+    }));
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.click('[data-service="google-workspace"]');
+    await page.click("#google-select-all");
+    await page.click("#catalog-connect");
+    await page.getByText("Nothing saved.", { exact: false }).waitFor();
+    assert.ok(await page.isChecked('[data-google-service="google-calendar"]'));
+    assert.ok(!await page.isChecked('[data-google-service="google-tasks"]'));
+    assert.equal(requests.length, 1);
+    await page.click("#catalog-connect");
+    await page.waitForSelector(".connection-result a");
+    assert.deepEqual(requests[1], ["google-calendar"]);
+  }));
